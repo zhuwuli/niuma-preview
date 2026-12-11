@@ -1,7 +1,11 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -10,595 +14,857 @@ using Forms = System.Windows.Forms;
 
 namespace NiuMa
 {
-    public partial class MainWindow : Window
+    public sealed class MainWindow : Window
     {
-        AppSettings _s;
-        Border _root, _panel, _barFill, _mini, _miniDot;
-        Grid _barTrack;
-        Border _bg;
-        ImageBrush _bgBrush;
-        FrameworkElement _full;
-        TextBlock _title, _clock, _status, _countdown, _speed, _wish, _progressText, _hoursText,
-                  _month, _monthSub, _hourly, _quote, _mask, _miniMask, _miniStatus;
-        Odometer _odo, _miniOdo;
-        Button _eyeBtn, _pinBtn;
-        ScaleTransform _scale = new ScaleTransform(1, 1);
-        Forms.NotifyIcon _tray;
-        Stopwatch _sw = Stopwatch.StartNew();
+        internal const string ShowKey = "Ctrl+Shift+F9", MaskKey = "Ctrl+Shift+F10", ThroughKey = "Ctrl+Shift+F11";
+        readonly Stopwatch _clock = Stopwatch.StartNew();
         DateTime _base = DateTime.Now;
-        WorkState? _lastState;
-        long _lastSecond = -1;
-        int _quoteIdx;
-        DateTime _quoteAt = DateTime.MinValue;
-        DispatcherTimer _timer;
-        SettingsWindow _settingsWin;
-        bool _exiting;
-        Snapshot _snap;
+        readonly DispatcherTimer _tick, _dockWatch;
+        readonly Func<AppSettings, bool> _saveSettings;
+        readonly AttendanceBook _book;
+        AppSettings _s;
+        WorkSchedule _schedule;
+        DayPlan _today;
+        MonthPlan _month;
+        Snapshot _snapshot;
+        DateTime _snapshotTime, _lastSample, _outsideSince, _renderedAt;
+        bool _exiting, _gripped, _trayHidden, _edgeOpen, _renderSubscribed, _dragPending, _dragging, _initialized, _hotkeyFailure, _placementPending;
+        Point _dragStart;
+        Forms.NotifyIcon _tray;
+        ContextMenu _menu;
+        SettingsWindow _settingsWindow;
+        AttendanceWindow _calendarWindow;
+        Border _root, _grip, _fullFrame, _miniFrame, _background;
+        TextBlock _gripText, _appLabel, _status, _countdown, _fullMask, _miniMask, _miniStatus, _detailText, _quote, _monthText;
+        TextBlock _dayWish, _monthWish, _monthWishValue, _nextWish, _miniDayWish, _miniMonthWish;
+        Button _maskButton, _monthLink, _quoteButton;
+        Odometer _fullNumber, _miniNumber;
+        readonly ScaleTransform _barScale = new ScaleTransform(0, 1);
+        FrameworkElement _progress, _extras, _rewardCard, _miniRewards;
+        string _imageKey;
+        ImageBrush _backgroundImage;
+        string[] _quotes;
+        IList<WishItem> _wishes;
+        int _quoteIndex;
 
-        public MainWindow(AppSettings s)
+        public AppSettings Current { get { return _s; } }
+        public WorkSchedule Schedule { get { return _schedule; } }
+        public AttendanceBook Attendance { get { return _book; } }
+
+        public MainWindow(AppSettings settings) : this(settings, new AttendanceBook(Path.Combine(AppSettings.Dir, "attendance.db")), s => s.Save()) { }
+
+        internal MainWindow(AppSettings settings, AttendanceBook attendance, Func<AppSettings, bool> saveSettings)
         {
-            _s = s;
+            _s = settings; _book = attendance; _saveSettings = saveSettings;
+            _schedule = new WorkSchedule(settings);
+            _quotes = _s.QuoteList(); _wishes = _s.WishItems();
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = Brushes.Transparent;
             ResizeMode = ResizeMode.NoResize;
             ShowInTaskbar = false;
+            ShowActivated = false;
             SizeToContent = SizeToContent.WidthAndHeight;
             UseLayoutRounding = true;
-            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
             Icon = Ui.AppIconImage();
-            _quoteIdx = new Random().Next(1000);
-
-            BuildUi();
+            _tick = new DispatcherTimer(DispatcherPriority.Background);
+            _tick.Tick += (s, e) => Tick(true);
+            _dockWatch = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(180) };
+            _dockWatch.Tick += (s, e) => WatchEdge();
+            _root = new Border { Background = Brushes.Transparent };
+            Content = _root;
+            _root.PreviewMouseLeftButtonDown += OnMouseDown;
+            _root.PreviewMouseLeftButtonUp += OnMouseUp;
+            _root.PreviewMouseMove += OnMouseMove;
+            _root.LostMouseCapture += (s, e) => { if (!_dragging) _dragPending = false; };
             BuildTray();
-            ApplySettings(_s, false);
-
+            ApplyMode(false);
             SourceInitialized += OnSourceInitialized;
-            Loaded += (o, e) => PlaceWindow();
-            // 换分辨率、换系统缩放、拖到别的屏幕时自动重新适配
-            DpiChanged += (o, e) => Dispatcher.BeginInvoke(new Action(ApplyScale), DispatcherPriority.Background);
-            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += (o, e) => Dispatcher.BeginInvoke(new Action(ApplyScale), DispatcherPriority.Background);
-            CompositionTarget.Rendering += OnRender;
-            _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-            _timer.Tick += (o, e) => Tick(true);
-            _timer.Start();
-            Closing += (o, e) => { if (!_exiting) { e.Cancel = true; HideToTray(); } };
+            Loaded += (s, e) => { _initialized = true; RestorePlacement(); Tick(false); };
+            DpiChanged += (s, e) => QueuePlacement();
+            SizeChanged += (s, e) => { if (_initialized && !_dragging && IsVisible) QueuePlacement(); };
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += DisplayChanged;
+            Microsoft.Win32.SystemEvents.TimeChanged += TimeChanged;
+            Closing += (s, e) => { if (!_exiting) { e.Cancel = true; HideToTray(); } };
         }
 
         public DateTime Now()
         {
-            var t = _base + _sw.Elapsed;
-            var real = DateTime.Now;
-            if (Math.Abs((real - t).TotalSeconds) > 0.5) { _base = real; _sw.Restart(); t = real; }
-            return t;
+            var value = _base + _clock.Elapsed;
+            var wall = DateTime.Now;
+            if (Math.Abs((wall - value).TotalSeconds) > 0.5) { _base = wall; _clock.Restart(); return wall; }
+            return value;
         }
 
-        void OnSourceInitialized(object sender, EventArgs e)
+        void DisplayChanged(object s, EventArgs e) { QueuePlacement(); }
+        void TimeChanged(object s, EventArgs e)
         {
-            var src = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
-            src.AddHook(WndProc);
-            var h = src.Handle;
-            uint mods = Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT;
-            Native.RegisterHotKey(h, 1, mods, (uint)'M');
-            Native.RegisterHotKey(h, 2, mods, (uint)'T');
-            Native.RegisterHotKey(h, 3, mods, (uint)'H');
+            if (!_exiting) Dispatcher.BeginInvoke(new Action(() => { if (!_exiting) { _lastSample = default(DateTime); Tick(false); } }));
+        }
+        void QueuePlacement()
+        {
+            if (_exiting || _placementPending) return;
+            _placementPending = true;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _placementPending = false;
+                if (_initialized && !_dragging && !_exiting) RestorePlacement();
+            }), DispatcherPriority.Loaded);
+        }
+
+        void OnSourceInitialized(object s, EventArgs e)
+        {
+            var h = Placement.Handle(this);
+            HwndSource.FromHwnd(h).AddHook(WndProc);
+            uint modifiers = Native.MOD_CONTROL | Native.MOD_SHIFT | Native.MOD_NOREPEAT;
+            bool a = Native.RegisterHotKey(h, 1, modifiers, 0x78);
+            bool b = Native.RegisterHotKey(h, 2, modifiers, 0x79);
+            bool c = Native.RegisterHotKey(h, 3, modifiers, 0x7a);
+            _hotkeyFailure = !a || !b || !c;
             Native.SetExStyle(this, Native.WS_EX_TOOLWINDOW, true);
-            Native.SetExStyle(this, Native.WS_EX_TRANSPARENT, _s.ClickThrough);
+            ApplyClickThrough();
         }
 
-        IntPtr WndProc(IntPtr hwnd, int msg, IntPtr w, IntPtr l, ref bool handled)
+        IntPtr WndProc(IntPtr h, int message, IntPtr w, IntPtr l, ref bool handled)
         {
-            if (msg == Native.WM_HOTKEY)
+            if (message == 0x0021 && _gripped) { handled = true; return new IntPtr(3); } // WM_MOUSEACTIVATE / MA_NOACTIVATE
+            if (message == Native.WM_HOTKEY)
             {
-                int id = w.ToInt32();
-                if (id == 1) ToggleVisible();
-                else if (id == 2) ToggleClickThrough();
-                else if (id == 3) ToggleMask();
                 handled = true;
+                if (w.ToInt32() == 1) ToggleVisible();
+                else if (w.ToInt32() == 2) ToggleMask();
+                else if (w.ToInt32() == 3) ToggleClickThrough();
             }
-            else if (msg == Native.ShowMeMessage)
-            {
-                ShowFromTray();
-                handled = true;
-            }
+            else if (message == Native.ShowMeMessage) { handled = true; ShowFromTray(); }
             return IntPtr.Zero;
         }
 
-        void PlaceWindow()
+        Edge Dock { get { return _s.EdgeMode == 0 || _s.DockEdge < 1 || _s.DockEdge > 4 ? Edge.None : (Edge)_s.DockEdge; } }
+        bool ContentVisible { get { return IsVisible && !_trayHidden && !_gripped; } }
+
+        void RestorePlacement()
         {
-            ApplyScale();
+            if (!IsVisible || _dragging) return;
+            var screen = Placement.Monitor(_s.DisplayDevice);
+            if (screen == null)
+            {
+                screen = Forms.Screen.PrimaryScreen;
+                if (!string.IsNullOrEmpty(_s.DisplayDevice))
+                {
+                    _s.DockEdge = 0; _s.NormalX = .95; _s.NormalY = .08; _s.DisplayDevice = screen.DeviceName;
+                    _edgeOpen = false; ApplyMode(false); Persist();
+                }
+            }
+            MoveToScreen(screen);
+        }
+
+        void MoveToScreen(Forms.Screen screen)
+        {
             UpdateLayout();
-            var wa = CurrentWorkArea();
-            double vl = SystemParameters.VirtualScreenLeft, vt = SystemParameters.VirtualScreenTop;
-            double vr = vl + SystemParameters.VirtualScreenWidth, vb = vt + SystemParameters.VirtualScreenHeight;
-            bool valid = !double.IsNaN(_s.Left) && !double.IsNaN(_s.Top)
-                && _s.Left + 60 < vr && _s.Left + ActualWidth - 60 > vl
-                && _s.Top >= vt - 10 && _s.Top + 40 < vb;
-            if (valid) { Left = _s.Left; Top = _s.Top; }
+            var area = screen.WorkingArea;
+            PlaceIn(area);
+            ResizeFor(area);
+            UpdateLayout();
+            PlaceIn(area);
+        }
+
+        void PlaceIn(System.Drawing.Rectangle area)
+        {
+            Placement.Move(this, Placement.Position(area, Placement.Size(this), Dock, _s.EdgeAnchor, _s.NormalX, _s.NormalY));
+        }
+
+        void ResizeFor(System.Drawing.Rectangle area)
+        {
+            if (_gripped) return;
+            var dpi = VisualTreeHelper.GetDpi(this);
+            double width = area.Width / dpi.DpiScaleX, height = area.Height / dpi.DpiScaleY;
+            var view = _s.Mini ? _miniFrame : _fullFrame;
+            if (view == null) return;
+            double natural = Math.Min(1.6, Math.Max(.7, height / 920)) * Finite(_s.UiZoom, 1, .5, 2);
+            var scale = (ScaleTransform)view.LayoutTransform;
+            double baseWidth = view.DesiredSize.Width / Math.Max(.3, scale.ScaleX);
+            double baseHeight = view.DesiredSize.Height / Math.Max(.3, scale.ScaleY);
+            if (baseWidth > 0) natural = Math.Min(natural, (width - 6) / baseWidth);
+            if (baseHeight > 0) natural = Math.Min(natural, (height - 6) / baseHeight);
+            natural = Math.Round(Math.Max(.3, natural), 3);
+            if (Math.Abs(natural - scale.ScaleX) > .001) { scale.ScaleX = natural; scale.ScaleY = natural; }
+        }
+
+        void Remember(System.Drawing.Rectangle rect, Forms.Screen screen, Edge edge)
+        {
+            var area = screen.WorkingArea;
+            _s.DisplayDevice = screen.DeviceName; _s.DockEdge = (int)edge;
+            _s.NormalX = Placement.Fraction(rect.Left - area.Left, area.Width - rect.Width);
+            _s.NormalY = Placement.Fraction(rect.Top - area.Top, area.Height - rect.Height);
+            _s.EdgeAnchor = Placement.Vertical(edge) ? Placement.Fraction(rect.Top + rect.Height / 2 - area.Top, area.Height)
+                : Placement.Fraction(rect.Left + rect.Width / 2 - area.Left, area.Width);
+        }
+
+        static bool OverButton(DependencyObject obj)
+        {
+            for (; obj != null; obj = obj is Visual ? VisualTreeHelper.GetParent(obj) : LogicalTreeHelper.GetParent(obj))
+                if (obj is ButtonBase) return true;
+            return false;
+        }
+
+        void OnMouseDown(object sender, MouseButtonEventArgs e)
+        {
+            if (OverButton(e.OriginalSource as DependencyObject)) return;
+            if (!_gripped && e.ClickCount == 2) { ToggleMini(); e.Handled = true; return; }
+            _dragStart = e.GetPosition(_root);
+            _dragPending = _root.CaptureMouse();
+            e.Handled = true;
+        }
+
+        void OnMouseUp(object sender, MouseButtonEventArgs e)
+        {
+            if (!_dragPending) return;
+            _dragPending = false; _root.ReleaseMouseCapture();
+            if (_gripped) OpenGrip();
+            e.Handled = true;
+        }
+
+        void OnMouseMove(object sender, MouseEventArgs e)
+        {
+            if (!_dragPending || e.LeftButton != MouseButtonState.Pressed) return;
+            var p = e.GetPosition(_root);
+            if (Math.Abs(p.X - _dragStart.X) < SystemParameters.MinimumHorizontalDragDistance &&
+                Math.Abs(p.Y - _dragStart.Y) < SystemParameters.MinimumVerticalDragDistance) return;
+            _dragPending = false; _dragging = true; _root.ReleaseMouseCapture();
+            bool fromGrip = _gripped;
+            try { DragMove(); }
+            catch (InvalidOperationException) { return; }
+            finally { _dragging = false; }
+            var cursor = Forms.Cursor.Position;
+            var screen = Forms.Screen.FromPoint(cursor);
+            var rect = Placement.Bounds(this);
+            if (fromGrip)
+            {
+                _s.DockEdge = 0; _edgeOpen = false;
+                ApplyMode(false);
+                ResizeFor(screen.WorkingArea); UpdateLayout();
+                var size = Placement.Size(this);
+                rect = new System.Drawing.Rectangle(cursor.X - size.Width / 2, cursor.Y - 22, size.Width, size.Height);
+            }
+            var edge = fromGrip || _s.EdgeMode == 0 ? Edge.None
+                : Placement.Nearest(rect, screen.WorkingArea, 18 * VisualTreeHelper.GetDpi(this).DpiScaleX);
+            Remember(rect, screen, edge);
+            _edgeOpen = false; ApplyMode(false); MoveToScreen(screen);
+            Persist(); Tick(false);
+        }
+
+        void OpenGrip()
+        {
+            if (!_gripped) return;
+            _edgeOpen = true;
+            _outsideSince = default(DateTime);
+            ApplyMode(true);
+        }
+
+        void WatchEdge()
+        {
+            if (!_edgeOpen || Dock == Edge.None || _s.EdgeMode != 2 || _trayHidden) { _dockWatch.Stop(); return; }
+            if (_dragging || _dragPending || (_menu != null && _menu.IsOpen) || Placement.Bounds(this).Contains(Forms.Cursor.Position))
+            { _outsideSince = default(DateTime); return; }
+            var now = Now();
+            if (_outsideSince == default(DateTime)) _outsideSince = now;
+            if ((now - _outsideSince).TotalMilliseconds < 550) return;
+            _edgeOpen = false; ApplyMode(true);
+        }
+
+        static double Finite(double value, double fallback, double minimum, double maximum)
+        {
+            return double.IsNaN(value) ? fallback : Math.Max(minimum, Math.Min(maximum, value));
+        }
+
+        void ApplyMode(bool refresh)
+        {
+            _gripped = Dock != Edge.None && _s.EdgeMode == 2 && !_edgeOpen;
+            if (_gripped)
+            {
+                if (_grip == null)
+                {
+                    _gripText = Ui.T("", 16, Brushes.White, FontWeights.Bold);
+                    _gripText.TextAlignment = TextAlignment.Center;
+                    _gripText.VerticalAlignment = VerticalAlignment.Center;
+                    _grip = new Border { Child = _gripText, CornerRadius = new CornerRadius(5), Background = Ui.B("#35543E"),
+                        Cursor = Cursors.Hand, ToolTip = "单击展开，或拖离边缘" };
+                    System.Windows.Automation.AutomationProperties.SetName(_grip, "贴边把手：单击展开，拖动解除");
+                }
+                var edge = Dock;
+                bool upright = Placement.Vertical(edge);
+                _grip.Width = upright ? 18 : 64; _grip.Height = upright ? 64 : 18;
+                _gripText.Text = edge == Edge.Left ? "›" : edge == Edge.Right ? "‹" : edge == Edge.Top ? "⌄" : "⌃";
+                _root.Child = _grip;
+            }
+            else if (_s.Mini)
+            {
+                if (_miniFrame == null) BuildMini();
+                _root.Child = _miniFrame;
+            }
             else
             {
-                Left = wa.Right - ActualWidth - 24;
-                Top = wa.Top + 24;
+                if (_fullFrame == null) BuildFull();
+                _root.Child = _fullFrame;
+                if (!_trayHidden) ApplyBackground();
+            }
+
+            if (_fullNumber != null) _fullNumber.Configure(_s.Currency, _s.Odometer);
+            if (_miniNumber != null) _miniNumber.Configure(_s.Currency, _s.Odometer);
+            var paper = new SolidColorBrush(Color.FromArgb((byte)Math.Round(255 * Finite(_s.PanelOpacity, .85, 0, 1)), 255, 252, 241));
+            paper.Freeze();
+            if (_fullFrame != null) _fullFrame.Background = paper;
+            if (_miniFrame != null) _miniFrame.Background = paper;
+            Topmost = _gripped || (_edgeOpen && _s.EdgeMode == 2) || _s.Topmost;
+            Opacity = _gripped ? 1 : Finite(_s.WindowOpacity, 1, .2, 1);
+            Title = AppTitle();
+            if (_appLabel != null) _appLabel.Text = Title;
+            if (_tray != null) _tray.Text = Title.Length > 60 ? Title.Substring(0, 60) : Title;
+            ApplyClickThrough();
+            if (_edgeOpen && _s.EdgeMode == 2 && !_trayHidden) _dockWatch.Start(); else _dockWatch.Stop();
+            _root.ContextMenu = _menu;
+            if (refresh && _initialized)
+            {
+                Tick(false);
+                if (!_trayHidden) RestorePlacement();
             }
         }
 
-        void SavePosition()
+        string AppTitle()
         {
-            _s.Left = Left; _s.Top = Top;
-            _s.Save();
+            string name = string.IsNullOrWhiteSpace(_s.AppName) ? AppSettings.DefaultAppName : _s.AppName;
+            return name.Contains("试用版") ? name : name + " · 试用版";
         }
 
-        // 窗口所在显示器的工作区（WPF 设备无关单位），多屏、不同 DPI 都按当前屏计算
-        Rect CurrentWorkArea()
-        {
-            var h = new WindowInteropHelper(this).Handle;
-            var src = PresentationSource.FromVisual(this);
-            if (h == IntPtr.Zero || src == null || src.CompositionTarget == null) return SystemParameters.WorkArea;
-            var wa = Forms.Screen.FromHandle(h).WorkingArea;
-            var m = src.CompositionTarget.TransformFromDevice;
-            return new Rect(m.Transform(new Point(wa.Left, wa.Top)), m.Transform(new Point(wa.Right, wa.Bottom)));
-        }
+        void ApplyClickThrough() { Native.SetExStyle(this, Native.WS_EX_TRANSPARENT, _s.ClickThrough && !_gripped); }
 
-        // 自动缩放：完整窗口高度约占屏幕工作区的一半，再乘以用户设置的「界面大小」
-        // 无论 1080p / 2K / 4K、任何系统缩放比例，看起来的比例都一致
-        const double RefHeight = 1050;
-
-        double EffectiveScale()
+        void ApplyBackground()
         {
-            var wa = CurrentWorkArea();
-            double auto = Math.Max(0.6, Math.Min(3.0, wa.Height / RefHeight));
-            double sc = auto * Math.Max(0.5, Math.Min(2.0, _s.UiZoom));
-            // 无论怎么放大，都不超出屏幕（只影响显示，不写回设置）
-            var c = (UIElement)Content;
-            if (c != null && _scale.ScaleY > 0)
+            if (_background == null) return;
+            double opacity = Finite(_s.BgOpacity, 1, 0, 1);
+            if (opacity == 0) { _background.Background = null; _imageKey = null; _backgroundImage = null; return; }
+            string image = _s.BgPath ?? "";
+            if (_imageKey != image)
             {
-                c.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-                double natW = c.DesiredSize.Width / _scale.ScaleX, natH = c.DesiredSize.Height / _scale.ScaleY;
-                if (natH > 0) sc = Math.Min(sc, wa.Height * 0.94 / natH);
-                if (natW > 0) sc = Math.Min(sc, wa.Width * 0.94 / natW);
+                var bitmap = Ui.LoadBackground(image);
+                _backgroundImage = bitmap == null ? null : new ImageBrush(bitmap) { Stretch = Stretch.UniformToFill };
+                if (_backgroundImage != null) _backgroundImage.Freeze();
+                _imageKey = image;
             }
-            return Math.Max(0.3, sc);
+            _background.Background = _backgroundImage;
+            _background.Opacity = opacity * .32;
         }
 
-        void ApplyScale()
+        static Border Plate(UIElement child)
         {
-            double sc = Math.Round(EffectiveScale(), 3);
-            if (Math.Abs(_scale.ScaleX - sc) < 0.001) return;
-            _scale.ScaleX = sc; _scale.ScaleY = sc;
-            if (!IsLoaded) return;
-            UpdateLayout();
-            KeepOnScreen();
+            return new Border { Child = child, BorderThickness = new Thickness(1), BorderBrush = Ui.B("#D8CDB2"),
+                CornerRadius = new CornerRadius(13), LayoutTransform = new ScaleTransform(), Margin = new Thickness(4) };
         }
 
-        void KeepOnScreen()
+        void BuildFull()
         {
-            var wa = CurrentWorkArea();
-            if (Left + ActualWidth > wa.Right) Left = Math.Max(wa.Left, wa.Right - ActualWidth);
-            if (Top + ActualHeight > wa.Bottom) Top = Math.Max(wa.Top, wa.Bottom - ActualHeight);
-            if (Left < wa.Left) Left = wa.Left;
-            if (Top < wa.Top) Top = wa.Top;
-        }
-        static readonly Thickness RowGap = new Thickness(0, 0, 0, 6);
+            var layers = new Grid { Width = 312, ClipToBounds = true };
+            _background = new Border { IsHitTestVisible = false };
+            layers.Children.Add(_background);
+            var panel = new StackPanel { Margin = new Thickness(14, 9, 14, 12) };
+            var header = new DockPanel { Margin = new Thickness(0, 0, 0, 7) };
+            var actions = new StackPanel { Orientation = Orientation.Horizontal };
+            _maskButton = Ui.IconButton(((char)0xE890).ToString(), "防窥 (" + MaskKey + ")", ToggleMask);
+            actions.Children.Add(_maskButton);
+            actions.Children.Add(Ui.IconButton(((char)0xE73F).ToString(), "迷你模式", ToggleMini));
+            actions.Children.Add(Ui.IconButton(((char)0xE713).ToString(), "设置", OpenSettings));
+            actions.Children.Add(Ui.IconButton(((char)0xE921).ToString(), "隐藏到托盘 (" + ShowKey + ")", HideToTray));
+            DockPanel.SetDock(actions, System.Windows.Controls.Dock.Right);
+            header.Children.Add(actions);
+            _appLabel = Ui.T("", 13, Ui.Ink, FontWeights.Bold);
+            _appLabel.VerticalAlignment = VerticalAlignment.Center;
+            _appLabel.TextTrimming = TextTrimming.CharacterEllipsis; _appLabel.TextWrapping = TextWrapping.NoWrap;
+            header.Children.Add(_appLabel);
+            panel.Children.Add(header);
+            panel.Children.Add(Ui.T("今日已赚", 12, Ui.Sub, FontWeights.SemiBold));
+            var counter = new Grid { Height = 48, ClipToBounds = true };
+            _fullNumber = new Odometer(Ui.Num, 35, Ui.Carrot) { VerticalAlignment = VerticalAlignment.Center };
+            _fullMask = Ui.T("****", 35, Ui.Carrot, FontWeights.Bold, Ui.Num);
+            _fullMask.VerticalAlignment = VerticalAlignment.Center;
+            counter.Children.Add(_fullNumber); counter.Children.Add(_fullMask);
+            panel.Children.Add(counter);
 
-        void BuildUi()
-        {
-            _root = new Border
+            var status = new DockPanel { Margin = new Thickness(0, 1, 0, 8) };
+            _status = Ui.T("", 14, Ui.Blue, FontWeights.Bold); _status.Margin = new Thickness(0, 0, 10, 0);
+            _countdown = Ui.T("", 12, Ui.Sub); _countdown.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(_status, System.Windows.Controls.Dock.Left);
+            status.Children.Add(_status); status.Children.Add(_countdown); panel.Children.Add(status);
+
+            var track = new Grid { Height = 4, Margin = new Thickness(0, 0, 0, 8) };
+            track.Children.Add(new Border { CornerRadius = new CornerRadius(2), Background = Ui.B("#29A48E56") });
+            track.Children.Add(new Border { CornerRadius = new CornerRadius(2), Background = Ui.B("#61805D"), RenderTransform = _barScale });
+            _progress = track; panel.Children.Add(track);
+            var wishes = new StackPanel();
+            _dayWish = WishLine(12, Ui.Ink);
+            _monthWish = WishLine(12, Ui.Leaf);
+            _monthWish.FontWeight = FontWeights.SemiBold;
+            _monthWishValue = WishLine(12, Ui.Leaf);
+            _monthWishValue.FontWeight = FontWeights.Bold;
+            _monthWishValue.Margin = new Thickness(6, 0, 0, 0);
+            var monthWishRow = new DockPanel();
+            DockPanel.SetDock(_monthWishValue, System.Windows.Controls.Dock.Right);
+            monthWishRow.Children.Add(_monthWishValue);
+            monthWishRow.Children.Add(_monthWish);
+            _nextWish = WishLine(11, Ui.Sub);
+            wishes.Children.Add(_dayWish); wishes.Children.Add(monthWishRow); wishes.Children.Add(_nextWish);
+            _rewardCard = new Border
             {
-                CornerRadius = new CornerRadius(16), Background = Ui.B("#F3ECD3"),
-                BorderBrush = Ui.B("#40000000"), BorderThickness = new Thickness(1), Margin = new Thickness(12),
-                Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 16, ShadowDepth = 3, Opacity = 0.28 },
+                Child = wishes, Margin = new Thickness(0, 0, 0, 8), Padding = new Thickness(8, 4, 7, 5),
+                Background = Ui.B("#DDF5F2E3"), BorderBrush = Ui.B("#9BA580"), BorderThickness = new Thickness(2, 0, 0, 0),
+                CornerRadius = new CornerRadius(3), Visibility = Visibility.Collapsed
             };
-            var layers = new Grid { ClipToBounds = true };
-            // 背景用画刷绘制，不参与布局，窗口大小只由内容决定
-            _bg = new Border();
-            RenderOptions.SetBitmapScalingMode(_bg, BitmapScalingMode.HighQuality);
-            layers.Children.Add(_bg);
-            _root.SizeChanged += (o, e) =>
-            {
-                layers.Clip = new RectangleGeometry(new Rect(0, 0, _root.ActualWidth - 2, _root.ActualHeight - 2), 15, 15);
-            };
+            panel.Children.Add(_rewardCard);
+            _monthText = Ui.T("", 12, Ui.Sub);
+            _monthLink = new Button { Content = _monthText, ToolTip = "打开月历，编辑请假和补班", Padding = new Thickness(6, 4, 6, 4),
+                Background = Ui.B("#83FFF9E7"), BorderBrush = Ui.B("#CFC4A8"), HorizontalContentAlignment = HorizontalAlignment.Left, Cursor = Cursors.Hand };
+            _monthLink.Click += (s, e) => OpenCalendar();
+            panel.Children.Add(_monthLink);
 
-            var content = new Grid();
-            content.Children.Add(BuildFull());
-            content.Children.Add(BuildMini());
-            layers.Children.Add(content);
-            _root.Child = layers;
-            _root.LayoutTransform = _scale;
-            Content = _root;
-
-            _root.MouseLeftButtonDown += (o, e) =>
-            {
-                if (e.ClickCount == 2) { ToggleMini(); return; }
-                try { DragMove(); } catch { }
-                SnapToEdges();
-                SavePosition();
-            };
-            _root.ContextMenu = BuildMenu();
-        }
-
-        FrameworkElement BuildFull()
-        {
-            var sp = new StackPanel { Width = 330, Margin = new Thickness(14, 10, 14, 14) };
-
-            var header = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 8) };
-            var btns = new StackPanel { Orientation = Orientation.Horizontal };
-            _eyeBtn = Ui.IconButton(((char)0xE7B3).ToString(), "老板来了：隐藏金额 (Ctrl+Alt+H)", ToggleMask);
-            _pinBtn = Ui.IconButton(((char)0xE718).ToString(), "窗口置顶", () => { _s.Topmost = !_s.Topmost; ApplyVisual(_s); _s.Save(); });
-            btns.Children.Add(_eyeBtn);
-            btns.Children.Add(_pinBtn);
-            btns.Children.Add(Ui.IconButton(((char)0xE73F).ToString(), "迷你模式 (双击窗口也可切换)", ToggleMini));
-            btns.Children.Add(Ui.IconButton(((char)0xE713).ToString(), "设置", OpenSettings));
-            btns.Children.Add(Ui.IconButton(((char)0xE921).ToString(), "隐藏到托盘 (Ctrl+Alt+M)", HideToTray));
-            DockPanel.SetDock(btns, Dock.Right);
-            header.Children.Add(btns);
-            var logo = new Image { Source = Ui.AppIconImage(), Width = 24, Height = 24, Margin = new Thickness(0, 0, 8, 0) };
-            header.Children.Add(logo);
-            _title = Ui.T("", 15, Ui.Ink, FontWeights.Bold);
-            _title.TextWrapping = TextWrapping.NoWrap;
-            _title.TextTrimming = TextTrimming.CharacterEllipsis;
-            _title.VerticalAlignment = VerticalAlignment.Center;
-            header.Children.Add(_title);
-            sp.Children.Add(header);
-
-            _panel = new Border { CornerRadius = new CornerRadius(12), Padding = new Thickness(16, 14, 16, 14) };
-            var card = new StackPanel();
-            _panel.Child = card;
-            sp.Children.Add(_panel);
-
-            _clock = Ui.T("", 13, Ui.Sub, null, Ui.Num);
-            _clock.Margin = new Thickness(0, 0, 0, 8);
-            card.Children.Add(_clock);
-            _status = Ui.T("", 24, Ui.Blue, FontWeights.Bold);
-            card.Children.Add(_status);
-            _countdown = Ui.T("", 14, Ui.Ink);
-            _countdown.Margin = new Thickness(0, 2, 0, 12);
-            card.Children.Add(_countdown);
-
-            card.Children.Add(Ui.T("今日已赚", 12, Ui.Sub));
-            var amountHost = new Grid { Margin = new Thickness(0, 2, 0, 2), Height = 54 };
-            _odo = new Odometer(Ui.Num, 40, Ui.Carrot) { VerticalAlignment = VerticalAlignment.Center };
-            _mask = Ui.T("", 40, Ui.Carrot, FontWeights.Bold, Ui.Num);
-            _mask.VerticalAlignment = VerticalAlignment.Center;
-            amountHost.Children.Add(_odo);
-            amountHost.Children.Add(_mask);
-            card.Children.Add(amountHost);
-            _speed = Ui.T("", 12, Ui.Sub);
-            _speed.Margin = RowGap;
-            card.Children.Add(_speed);
-            _wish = Ui.T("", 13, Ui.Ink);
-            _wish.Margin = new Thickness(0, 0, 0, 12);
-            card.Children.Add(_wish);
-
-            var pg = new DockPanel();
-            _progressText = Ui.T("", 12, Ui.Sub);
-            _hoursText = Ui.T("", 12, Ui.Sub, null, Ui.Num);
-            DockPanel.SetDock(_hoursText, Dock.Right);
-            pg.Children.Add(_hoursText);
-            pg.Children.Add(_progressText);
-            card.Children.Add(pg);
-            _barTrack = new Grid { Height = 8, Margin = new Thickness(0, 6, 0, 14) };
-            _barTrack.Children.Add(new Border { CornerRadius = new CornerRadius(4), Background = Ui.B("#22000000") });
-            _barFill = new Border { CornerRadius = new CornerRadius(4), HorizontalAlignment = HorizontalAlignment.Left, Width = 0,
-                Background = new LinearGradientBrush((Color)ColorConverter.ConvertFromString("#5E9A3A"), (Color)ColorConverter.ConvertFromString("#E0702E"), 0) };
-            _barTrack.Children.Add(_barFill);
-            card.Children.Add(_barTrack);
-
-            card.Children.Add(new Border { Height = 1, Background = Ui.B("#1F000000"), Margin = new Thickness(0, 0, 0, 10) });
-            var mrow = new DockPanel();
-            _month = Ui.T("", 18, Ui.Blue, FontWeights.Bold, Ui.Num);
-            DockPanel.SetDock(_month, Dock.Right);
-            mrow.Children.Add(_month);
-            var ml = Ui.T("本月累计", 13, Ui.Ink, FontWeights.SemiBold);
-            ml.VerticalAlignment = VerticalAlignment.Center;
-            mrow.Children.Add(ml);
-            card.Children.Add(mrow);
-            _monthSub = Ui.T("", 11, Ui.Gray);
-            _monthSub.Margin = new Thickness(0, 2, 0, 10);
-            card.Children.Add(_monthSub);
-            _hourly = Ui.T("", 12, Ui.Sub);
-            _hourly.LineHeight = 20;
-            card.Children.Add(_hourly);
-
-            _quote = Ui.T("", 12, Ui.Leaf, null);
+            var extras = new StackPanel { Margin = new Thickness(0, 6, 0, 0), Visibility = Visibility.Collapsed };
+            _detailText = WishLine(11, Ui.Sub); _quote = WishLine(11, Ui.Leaf);
             _quote.FontStyle = FontStyles.Italic;
-            _quote.Margin = new Thickness(2, 10, 2, 0);
-            _quote.TextAlignment = TextAlignment.Center;
-            _quote.Cursor = Cursors.Hand;
-            _quote.ToolTip = "点我换一句";
-            _quote.MouseLeftButtonDown += (o, e) => { _quoteIdx++; _quoteAt = Now(); UpdateQuote(true); e.Handled = true; };
-            sp.Children.Add(_quote);
-
-            _full = sp;
-            return sp;
+            _quoteButton = new Button { Content = _quote, ToolTip = "换一句", Background = Brushes.Transparent, BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand, HorizontalContentAlignment = HorizontalAlignment.Left };
+            _quoteButton.Click += (s, e) => { _quoteIndex++; Tick(false); };
+            extras.Children.Add(_detailText); extras.Children.Add(_quoteButton); _extras = extras; panel.Children.Add(extras);
+            layers.Children.Add(panel);
+            _fullFrame = Plate(layers);
+            layers.SizeChanged += (s, e) => layers.Clip = new RectangleGeometry(new Rect(layers.RenderSize), 12, 12);
         }
 
-        FrameworkElement BuildMini()
+        void BuildMini()
         {
-            var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            _miniDot = new Border { Width = 8, Height = 8, CornerRadius = new CornerRadius(4), Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
-            row.Children.Add(_miniDot);
-            var host = new Grid();
-            _miniOdo = new Odometer(Ui.Num, 24, Ui.Carrot) { VerticalAlignment = VerticalAlignment.Center };
-            _miniMask = Ui.T("", 24, Ui.Carrot, FontWeights.Bold, Ui.Num);
-            host.Children.Add(_miniOdo);
-            host.Children.Add(_miniMask);
-            row.Children.Add(host);
+            var block = new StackPanel { Margin = new Thickness(11, 6, 11, 6) };
+            var row = new StackPanel { Orientation = Orientation.Horizontal };
+            var counter = new Grid();
+            _miniNumber = new Odometer(Ui.Num, 22, Ui.Carrot) { VerticalAlignment = VerticalAlignment.Center };
+            _miniMask = Ui.T("****", 22, Ui.Carrot, FontWeights.Bold, Ui.Num);
+            _miniMask.VerticalAlignment = VerticalAlignment.Center;
+            counter.Children.Add(_miniNumber); counter.Children.Add(_miniMask); row.Children.Add(counter);
             _miniStatus = Ui.T("", 12, Ui.Sub);
-            _miniStatus.VerticalAlignment = VerticalAlignment.Center;
-            _miniStatus.Margin = new Thickness(10, 0, 0, 0);
+            _miniStatus.Margin = new Thickness(9, 0, 0, 0); _miniStatus.VerticalAlignment = VerticalAlignment.Center;
             row.Children.Add(_miniStatus);
-            _mini = new Border
+            block.Children.Add(row);
+            var chips = new StackPanel
             {
-                Child = row, Padding = new Thickness(14, 8, 14, 8), CornerRadius = new CornerRadius(15),
-                ToolTip = "双击展开 · 右键菜单",
+                Orientation = Orientation.Horizontal, Margin = new Thickness(0, 3, 0, 0), Visibility = Visibility.Collapsed
             };
-            return _mini;
+            _miniDayWish = WishLine(11, Ui.Ink);
+            _miniMonthWish = WishLine(11, Ui.Leaf);
+            _miniDayWish.MaxWidth = 140; _miniMonthWish.MaxWidth = 145;
+            _miniDayWish.Margin = new Thickness(0, 0, 9, 0);
+            chips.Children.Add(_miniDayWish); chips.Children.Add(_miniMonthWish);
+            _miniRewards = chips;
+            block.Children.Add(chips);
+            _miniFrame = Plate(block);
         }
-        static string Glyph(int code) { return ((char)code).ToString(); }
 
-        MenuItem Item(string header, Action a)
+        static TextBlock WishLine(double size, Brush ink)
         {
-            var m = new MenuItem { Header = header };
-            m.Click += (o, e) => a();
-            return m;
+            var text = Ui.T("", size, ink);
+            text.TextWrapping = TextWrapping.NoWrap;
+            text.TextTrimming = TextTrimming.CharacterEllipsis;
+            return text;
         }
 
-        ContextMenu BuildMenu()
+        static bool SetLine(TextBlock line, string value)
         {
-            var cm = new ContextMenu();
-            cm.Opened += (o, e) =>
+            bool shown = !string.IsNullOrEmpty(value);
+            if (line.Text != value)
             {
-                cm.Items.Clear();
-                cm.Items.Add(Item("设置…", OpenSettings));
-                cm.Items.Add(Item(_s.Mini ? "展开完整面板" : "切换迷你模式", ToggleMini));
-                cm.Items.Add(Item(_s.Masked ? "显示金额" : "老板来了（隐藏金额）", ToggleMask));
-                cm.Items.Add(new MenuItem { Header = "窗口置顶", IsCheckable = true, IsChecked = _s.Topmost });
-                ((MenuItem)cm.Items[3]).Click += (a, b) => { _s.Topmost = !_s.Topmost; ApplyVisual(_s); _s.Save(); };
-                cm.Items.Add(Item("鼠标穿透（Ctrl+Alt+T 取消）", ToggleClickThrough));
-                cm.Items.Add(new Separator());
-                bool work = Engine.IsWorkDay(_s, Now());
-                cm.Items.Add(Item(work ? "今天请假/休息（不计薪）" : "今天要上班（计薪）", () =>
-                {
-                    bool normal = _s.WorkDaySet()[(int)Now().DayOfWeek];
-                    bool target = !work;
-                    _s.OverrideDate = Engine.DateKey(Now());
-                    _s.OverrideMode = target == normal ? 0 : (target ? 2 : 1);
-                    _s.Save(); _lastState = null; Tick(true);
-                }));
-                cm.Items.Add(Item("复制今日战报", CopyReport));
-                cm.Items.Add(new Separator());
-                cm.Items.Add(Item("隐藏到托盘", HideToTray));
-                cm.Items.Add(Item("退出", ExitApp));
-            };
-            cm.Items.Add(new MenuItem());
-            return cm;
+                line.Text = value;
+                line.ToolTip = shown ? value : null;
+            }
+            line.Visibility = shown ? Visibility.Visible : Visibility.Collapsed;
+            return shown;
+        }
+
+        static string WishLabel(WishProgress value, bool monthly, bool compact)
+        {
+            if (value.Item == null) return "";
+            string name = "「" + value.Item.Name + "」";
+            if (value.Count > 0)
+            {
+                if (!monthly) return (compact ? "今日 " : "今天赚到了") + name;
+                string count = value.Count.ToString("0");
+                return compact ? "本月 ×" + count + " " + name : "本月赚够了" + name;
+            }
+            return compact
+                ? (monthly ? "本月 " : "今日 ") + value.Percent + "% " + name
+                : monthly ? "月度目标 " + name : "今日目标 " + name + " · " + value.Percent + "%";
+        }
+
+        void ClearRewards()
+        {
+            if (_rewardCard != null)
+            {
+                SetLine(_dayWish, ""); SetLine(_monthWish, ""); SetLine(_monthWishValue, ""); SetLine(_nextWish, "");
+                _rewardCard.Visibility = Visibility.Collapsed;
+            }
+            if (_miniRewards != null)
+            {
+                SetLine(_miniDayWish, ""); SetLine(_miniMonthWish, "");
+                _miniRewards.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        void RenderRewards(double earned, decimal monthly)
+        {
+            if (_s.Masked || (!_s.ShowDailyWish && !_s.ShowMonthlyWish) || _wishes.Count == 0)
+            {
+                ClearRewards();
+                return;
+            }
+            var goals = new RewardSnapshot(_wishes, (decimal)earned, monthly, _s.MonthlyWish);
+            string todayLabel = _s.ShowDailyWish ? WishLabel(goals.Today, false, _s.Mini) : "";
+            string monthLabel = _s.ShowMonthlyWish ? WishLabel(goals.Month, true, _s.Mini) : "";
+            if (_s.Mini)
+            {
+                bool daily = SetLine(_miniDayWish, todayLabel), month = SetLine(_miniMonthWish, monthLabel);
+                _miniRewards.Visibility = daily || month ? Visibility.Visible : Visibility.Collapsed;
+                return;
+            }
+            bool showToday = SetLine(_dayWish, todayLabel), showMonth = SetLine(_monthWish, monthLabel);
+            SetLine(_monthWishValue, !showMonth ? "" :
+                (goals.Month.Count > 0 ? "×" + goals.Month.Count.ToString("0") : goals.Month.Percent + "%"));
+            var next = goals.NextMonth;
+            SetLine(_nextWish, !_s.ShowMonthlyWish || next.Item == null ? "" : "下一目标 " + next.Percent + "% · 「" + next.Item.Name + "」");
+            _rewardCard.Visibility = showToday || showMonth ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        static string StateLabel(WorkState state)
+        {
+            switch (state)
+            {
+                case WorkState.BeforeWork: return "未上班";
+                case WorkState.Working: return "上班中";
+                case WorkState.Lunch: return "午休";
+                case WorkState.Leave: return "请假中";
+                case WorkState.AfterWork: return "已下班";
+                case WorkState.Overtime: return "加班中";
+                default: return "休息日";
+            }
+        }
+
+        void Tick(bool notify)
+        {
+            if (_exiting) return;
+            bool visible = ContentVisible;
+            if (!visible && !_s.OffWorkNotify) { _tick.Stop(); SetRendering(false); return; }
+            var now = Now();
+            if (_today == null || _today.Date != now.Date)
+            {
+                _today = _schedule.Plan(now.Date, _book.Read(now.Date)); _month = null;
+            }
+            var r = _today.At(now);
+            if (notify && _s.OffWorkNotify && _lastSample != default(DateTime) && _lastSample <= now &&
+                (now - _lastSample).TotalMinutes <= 2 && _today.IsWorkDay && !_today.AllOnLeave)
+            {
+                var start = now.Date.AddMinutes(_schedule.Start);
+                var end = now.Date.AddMinutes(_schedule.End);
+                if (start > _lastSample && start <= now && r.State == WorkState.Working) Notify("开始计薪", "新的一天，开始计薪。");
+                if (end > _lastSample && end <= now)
+                    Notify("下班啦", _s.Masked ? "今日班次已结束。" : "今日已赚 " + _s.Currency + r.Earned.ToString("N2"));
+            }
+            _lastSample = now;
+            if (visible)
+            {
+                _snapshot = r; _snapshotTime = now;
+                RenderText(now, r);
+                if (!_s.Masked) SetCounter(r.Earned, _s.Odometer ? r.Speed : 0);
+            }
+            SetRendering(visible && _s.Odometer && !_s.Masked && r.Speed > 0);
+            var interval = TimeSpan.FromMilliseconds(Math.Ceiling(1000 * Math.Max(.05,
+                Math.Min(visible ? 1.0 : 30.0, _today.SecondsUntilSwitch(now) + .025))));
+            if (_tick.Interval != interval) _tick.Interval = interval;
+            if (!_tick.IsEnabled) _tick.Start();
+        }
+
+        void RenderText(DateTime now, Snapshot r)
+        {
+            string state = _today.AllOnLeave ? "全天请假" : StateLabel(r.State);
+            decimal accrued = 0;
+            if (!_s.Masked && ((!_s.Mini && _s.ShowMonthSummary) || (_s.ShowMonthlyWish && _wishes.Count > 0)))
+            {
+                if (_month == null) _month = new MonthPlan(_schedule, _book, now.Date, now.Date);
+                accrued = _month.ToDate(r);
+            }
+            RenderRewards(r.Earned, accrued);
+            if (_s.Mini)
+            {
+                _miniStatus.Text = r.State == WorkState.Working ? Engine.Duration(r.SecondsToNext, false) + "后下班" : state;
+                _miniMask.Visibility = _s.Masked ? Visibility.Visible : Visibility.Collapsed;
+                _miniNumber.Visibility = _s.Masked ? Visibility.Collapsed : Visibility.Visible;
+                return;
+            }
+            _status.Text = state;
+            _status.Foreground = r.State == WorkState.Working || r.State == WorkState.Overtime ? Ui.Blue : Ui.Leaf;
+            switch (r.State)
+            {
+                case WorkState.BeforeWork: _countdown.Text = "上班还有 " + Engine.Duration(r.SecondsToNext, true); break;
+                case WorkState.Working: _countdown.Text = "下班还有 " + Engine.Duration(r.SecondsToNext, true); break;
+                case WorkState.Lunch: _countdown.Text = "午休还剩 " + Engine.Duration(r.SecondsToNext, true); break;
+                case WorkState.Leave: _countdown.Text = _today.AllOnLeave ? "已按月历记录计算" : "请假还剩 " + Engine.Duration(r.SecondsToNext, true); break;
+                case WorkState.Overtime: _countdown.Text = "已加班 " + Engine.Duration(r.OvertimeSeconds, false); break;
+                default: _countdown.Text = r.State == WorkState.RestDay ? "今天不计薪" : "今日班次已结束"; break;
+            }
+            _fullMask.Visibility = _s.Masked ? Visibility.Visible : Visibility.Collapsed;
+            _fullNumber.Visibility = _s.Masked ? Visibility.Collapsed : Visibility.Visible;
+            ((TextBlock)_maskButton.Content).Text = _s.Masked ? ((char)0xED1A).ToString() : ((char)0xE890).ToString();
+            _barScale.ScaleX = r.Progress;
+            _progress.Visibility = _s.ShowProgress && r.PaidSeconds > 0 ? Visibility.Visible : Visibility.Collapsed;
+            _monthLink.Visibility = _s.ShowMonthSummary ? Visibility.Visible : Visibility.Collapsed;
+            _monthText.Text = !_s.ShowMonthSummary ? "" :
+                "本月累计  " + (_s.Masked ? "****" : _s.Currency + accrued.ToString("N2")) + "    ›  出勤月历";
+            string metric = "";
+            if (_s.ShowEarningRate && !_s.Masked) metric = "赚钱速度  " + _s.Currency + r.Speed.ToString("0.#####") + " / 秒";
+            if (_s.ShowPayday)
+            {
+                int days = Engine.DaysToPayDay(_s, now);
+                metric += (metric.Length > 0 ? "  ·  " : "") + (days == 0 ? "今天是发薪日" : "距离发薪日 " + days + " 天");
+            }
+            bool metrics = SetLine(_detailText, metric);
+            string quote = _s.Masked || !_s.ShowQuote || _quotes.Length == 0 ? "" :
+                _quotes[(int)((now.Ticks / TimeSpan.FromMinutes(10).Ticks + _quoteIndex) % _quotes.Length)];
+            bool saying = SetLine(_quote, quote);
+            _quoteButton.Visibility = saying ? Visibility.Visible : Visibility.Collapsed;
+            _quoteButton.ToolTip = saying ? quote + "\n单击换一句" : null;
+            _extras.Visibility = metrics || saying ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        void SetCounter(double value, double speed)
+        {
+            var number = _s.Mini ? _miniNumber : _fullNumber;
+            if (number != null) number.SetValue(value, Math.Max(2, Math.Min(6, _s.Decimals)), speed);
+        }
+
+        void SetRendering(bool enable)
+        {
+            if (_renderSubscribed == enable) return;
+            _renderSubscribed = enable;
+            if (enable) CompositionTarget.Rendering += OnRender;
+            else CompositionTarget.Rendering -= OnRender;
+        }
+
+        void OnRender(object sender, EventArgs e)
+        {
+            if (!ContentVisible || _s.Masked || _snapshot == null) return;
+            var now = _base + _clock.Elapsed;
+            if ((now - _renderedAt).TotalMilliseconds < 31 && now >= _renderedAt) return;
+            _renderedAt = now;
+            double elapsed = Math.Max(0, Math.Min(1.1, Math.Min(_snapshot.AnimationSeconds, (now - _snapshotTime).TotalSeconds)));
+            SetCounter(_snapshot.Earned + elapsed * _snapshot.Speed, _snapshot.Speed);
         }
 
         void BuildTray()
         {
             _tray = new Forms.NotifyIcon { Icon = Ui.AppIcon(), Visible = true };
-            var m = new Forms.ContextMenuStrip();
-            m.Items.Add("显示 / 隐藏", null, (o, e) => ToggleVisible());
-            m.Items.Add("设置…", null, (o, e) => OpenSettings());
-            m.Items.Add("鼠标穿透 开/关", null, (o, e) => ToggleClickThrough());
-            m.Items.Add("复制今日战报", null, (o, e) => CopyReport());
-            m.Items.Add("-");
-            m.Items.Add("退出", null, (o, e) => ExitApp());
-            _tray.ContextMenuStrip = m;
-            _tray.MouseClick += (o, e) => { if (e.Button == Forms.MouseButtons.Left) ToggleVisible(); };
-        }
+            var trayMenu = new Forms.ContextMenuStrip();
+            trayMenu.Items.Add("显示 / 隐藏", null, (s, e) => ToggleVisible());
+            trayMenu.Items.Add("出勤月历", null, (s, e) => OpenCalendar());
+            trayMenu.Items.Add("设置", null, (s, e) => OpenSettings());
+            trayMenu.Items.Add("鼠标穿透 开 / 关", null, (s, e) => ToggleClickThrough());
+            trayMenu.Items.Add("防窥 开 / 关", null, (s, e) => ToggleMask());
+            trayMenu.Items.Add("重新放到主屏", null, (s, e) => RecoverPlacement());
+            trayMenu.Items.Add("复制今日战报", null, (s, e) => CopyReport());
+            trayMenu.Items.Add("开源许可证", null, (s, e) => ShowLicense());
+            trayMenu.Items.Add("-");
+            trayMenu.Items.Add("退出试用版", null, (s, e) => ExitApp());
+            trayMenu.Opening += (s, e) => { if (_hotkeyFailure) _tray.Text = "努力搬砖 · 试用版（有快捷键冲突）"; };
+            _tray.ContextMenuStrip = trayMenu;
+            _tray.MouseClick += (s, e) => { if (e.Button == Forms.MouseButtons.Left) ToggleVisible(); };
 
-        public void ApplySettings(AppSettings s, bool save)
-        {
-            _s = s;
-            var img = Ui.LoadBackground(_s.BgPath);
-            _bgBrush = img == null ? null : new ImageBrush(img) { Stretch = Stretch.UniformToFill, AlignmentY = AlignmentY.Bottom };
-            _bg.Background = _bgBrush;
-            _odo.Configure(_s.Currency, _s.Odometer);
-            _miniOdo.Configure(_s.Currency, _s.Odometer);
-            ApplyVisual(_s);
-            if (IsLoaded) Native.SetExStyle(this, Native.WS_EX_TRANSPARENT, _s.ClickThrough);
-            _lastState = null;
-            _lastSecond = -1;
-            Tick(true);
-            if (save) _s.Save();
-        }
-
-        public void ApplyVisual(AppSettings s)
-        {
-            string name = string.IsNullOrWhiteSpace(s.AppName) ? "牛马脱敏器" : s.AppName.Trim();
-            Title = name;
-            _title.Text = name;
-            if (_tray != null) _tray.Text = name.Length > 60 ? name.Substring(0, 60) : name;
-            _bg.Opacity = Math.Max(0, Math.Min(1, s.BgOpacity));
-            byte a = (byte)Math.Round(Math.Max(0, Math.Min(1, s.PanelOpacity)) * 255);
-            _panel.Background = new SolidColorBrush(Color.FromArgb(a, 0xFB, 0xF7, 0xEA));
-            _mini.Background = new SolidColorBrush(Color.FromArgb((byte)Math.Max(a, (byte)120), 0xFB, 0xF7, 0xEA));
-            Opacity = Math.Max(0.2, Math.Min(1, s.WindowOpacity));
-            Topmost = s.Topmost;
-            _pinBtn.Opacity = s.Topmost ? 1 : 0.35;
-            _full.Visibility = s.Mini ? Visibility.Collapsed : Visibility.Visible;
-            _mini.Visibility = s.Mini ? Visibility.Visible : Visibility.Collapsed;
-            _root.CornerRadius = new CornerRadius(s.Mini ? 15 : 16);
-            ApplyMask();
-            ApplyScale();
-        }
-
-        void ApplyMask()
-        {
-            bool m = _s.Masked;
-            _odo.Visibility = m ? Visibility.Hidden : Visibility.Visible;
-            _miniOdo.Visibility = m ? Visibility.Hidden : Visibility.Visible;
-            _mask.Text = m ? _s.Currency + " ****.**" : "";
-            _miniMask.Text = _mask.Text;
-            _mask.Visibility = _miniMask.Visibility = m ? Visibility.Visible : Visibility.Collapsed;
-            ((TextBlock)_eyeBtn.Content).Text = Glyph(m ? 0xED1A : 0xE7B3);
-        }
-
-        void OnRender(object sender, EventArgs e)
-        {
-            if (!IsVisible || _snap == null) return;
-            var now = Now();
-            var r = Engine.Compute(_s, now);
-            _snap = r;
-            if (_s.Masked) return;
-            if (_s.Mini) _miniOdo.SetValue(r.Earned, _s.Decimals, r.Speed);
-            else
+            _menu = new ContextMenu();
+            _menu.Opened += (s, e) =>
             {
-                _odo.SetValue(r.Earned, _s.Decimals, r.Speed);
-                if (_barTrack.ActualWidth > 0) _barFill.Width = _barTrack.ActualWidth * Math.Max(0, Math.Min(1, r.Progress));
-            }
-        }
-        static readonly string[] Week = { "周日", "周一", "周二", "周三", "周四", "周五", "周六" };
-
-        void Tick(bool force)
-        {
-            var now = Now();
-            long sec = (long)(now - DateTime.MinValue).TotalSeconds;
-            if (!force && sec == _lastSecond) return;
-            _lastSecond = sec;
-            var r = Engine.Compute(_s, now);
-            _snap = r;
-            string c = _s.Currency;
-
-            _clock.Text = now.ToString("yyyy-MM-dd") + "  " + Week[(int)now.DayOfWeek] + "  " + now.ToString("HH:mm:ss");
-            string st, cd, mini;
-            Brush color;
-            switch (r.State)
-            {
-                case WorkState.RestDay: st = "休息日"; color = Ui.Leaf; cd = "今天不用当牛马，好好休息。"; mini = "休息"; break;
-                case WorkState.BeforeWork: st = "还没上班"; color = Ui.Gray; cd = "距离上班还有 " + Engine.Duration(r.SecondsToNext, true); mini = "未上班"; break;
-                case WorkState.Lunch: st = "午休中"; color = Ui.Leaf; cd = "午休还剩 " + Engine.Duration(r.SecondsToNext, true) + "，暂停计薪"; mini = "午休"; break;
-                case WorkState.Working: st = "上班中"; color = Ui.Blue; cd = "距离下班还有 " + Engine.Duration(r.SecondsToNext, true); mini = Engine.Duration(r.SecondsToNext, false) + "后下班"; break;
-                case WorkState.Overtime: st = "加班中"; color = Ui.Carrot; cd = "已加班 " + Engine.Duration(r.OvertimeSeconds, true) + "，按 " + _s.OvertimeRate + " 倍计"; mini = "加班中"; break;
-                default: st = "已下班"; color = Ui.Leaf; cd = "今天的牛马已下线，快跑！"; mini = "已下班"; break;
-            }
-            _status.Text = st; _status.Foreground = color; _countdown.Text = cd;
-            _miniStatus.Text = mini; _miniDot.Background = color;
-
-            int dec = Math.Max(2, Math.Min(6, _s.Decimals));
-            _speed.Text = r.Speed > 0 ? "当前赚钱速度  " + c + r.Speed.ToString("F" + dec) + " / 秒  ·  " + c + (r.Speed * 60).ToString("F2") + " / 分钟" : "当前赚钱速度  " + c + "0 / 秒（暂停计薪）";
-            _wish.Text = Engine.WishText(_s, r);
-            _progressText.Text = "今日工时进度 " + (r.Progress * 100).ToString("F1") + "%";
-            _hoursText.Text = (r.PaidElapsed / 3600).ToString("F2") + " / " + (r.PaidSeconds / 3600).ToString("F2") + " 小时";
-            _barTrack.Visibility = r.State == WorkState.RestDay ? Visibility.Collapsed : Visibility.Visible;
-
-            double month = Engine.MonthEarned(_s, now, r.Earned);
-            double monthTotal = Engine.MonthTotal(_s, now);
-            _month.Text = _s.Masked ? c + "****" : c + month.ToString("N2");
-            int pd = Engine.DaysToPayDay(_s, now);
-            _monthSub.Text = "已过的工作日按满勤计，本月满勤约 " + (_s.Masked ? "****" : c + monthTotal.ToString("N0")) + "  ·  " + (pd == 0 ? "今天发工资！" : "距离发薪日还有 " + pd + " 天");
-            _hourly.Text = "时薪 " + c + r.HourlyPay.ToString("F2") + "   ·   分薪 " + c + (r.HourlyPay / 60).ToString("F3") +
-                "\n今日满勤可得 " + (_s.Masked ? "****" : c + r.DailyPay.ToString("F2")) + (_s.SalaryMode == 1 ? "（月薪 " + (_s.Masked ? "****" : c + _s.Amount.ToString("N0")) + " ÷ " + _s.MonthDays + " 天）" : "");
-            UpdateQuote(false);
-
-            if (_lastState.HasValue && _lastState != r.State && _s.OffWorkNotify)
-            {
-                if (r.State == WorkState.AfterWork || (r.State == WorkState.Overtime && _lastState == WorkState.Working))
-                    Notify("下班啦！", "今天赚到 " + c + r.Earned.ToString("F2") + "，牛马可以下线了。");
-                else if (r.State == WorkState.Working && _lastState == WorkState.BeforeWork)
-                    Notify("开始计薪", "新的一天，钱开始到账了。");
-            }
-            _lastState = r.State;
-            if (_s.Masked) { _mask.Text = c + " ****.**"; _miniMask.Text = _mask.Text; }
-            OnRender(null, null);
+                _menu.Items.Clear();
+                AddMenu("出勤月历…", OpenCalendar);
+                var date = Now().Date;
+                var saved = _book.Edit(date);
+                if (!saved.IsEmpty) AddMenu("编辑今天的记录…", OpenCalendar);
+                else if (_schedule.IsScheduled(date)) AddMenu("今天请假（全天不计薪）", () => QuickToday(date, false));
+                else AddMenu("今天补班", () => QuickToday(date, true));
+                _menu.Items.Add(new Separator());
+                AddMenu(_s.Mini ? "展开" : "迷你模式", ToggleMini);
+                AddMenu(_s.Masked ? "显示金额" : "防窥：隐藏金额", ToggleMask);
+                AddMenu(_s.Topmost ? "取消置顶" : "窗口置顶", () => { _s.Topmost = !_s.Topmost; ApplyMode(false); Persist(); });
+                AddMenu(_s.ClickThrough ? "取消鼠标穿透" : "开启鼠标穿透", ToggleClickThrough);
+                AddMenu("复制今日战报", CopyReport);
+                _menu.Items.Add(new Separator());
+                AddMenu("设置…", OpenSettings);
+                AddMenu("隐藏到托盘", HideToTray);
+                AddMenu("退出试用版", ExitApp);
+            };
+            AddMenu("出勤月历", OpenCalendar);
         }
 
-        void UpdateQuote(bool force)
+        void AddMenu(string label, Action action)
         {
-            var q = _s.QuoteList();
-            if (q.Length == 0) { _quote.Visibility = Visibility.Collapsed; return; }
-            _quote.Visibility = Visibility.Visible;
-            var now = Now();
-            if (force || (now - _quoteAt).TotalMinutes >= 10 || string.IsNullOrEmpty(_quote.Text))
+            var item = new MenuItem { Header = label };
+            item.Click += (s, e) => action();
+            _menu.Items.Add(item);
+        }
+
+        void QuickToday(DateTime date, bool work)
+        {
+            if (_book.Has(date)) { OpenCalendar(); return; }
+            var record = new DayRecord { Kind = work ? DayOverride.Work : DayOverride.Schedule };
+            if (!work) record.Leaves.Add(new LeavePeriod { Start = 0, End = 1440, Pay = LeavePay.Unpaid });
+            try { SaveAttendance(new[] { date }, record); }
+            catch (Exception e)
             {
-                if (!force) { _quoteIdx++; _quoteAt = now; }
-                _quote.Text = "“" + q[((_quoteIdx % q.Length) + q.Length) % q.Length] + "”";
+                if (!(e is IOException || e is InvalidDataException || e is UnauthorizedAccessException)) throw;
+                Notify("未保存出勤记录", e.Message);
             }
         }
 
-        void Notify(string title, string text)
+        public void SaveAttendance(IEnumerable<DateTime> dates, DayRecord record)
         {
-            try { _tray.ShowBalloonTip(5000, title, text, Forms.ToolTipIcon.Info); } catch { }
+            _book.Apply(dates, record); _today = null; _month = null;
+            Tick(false);
+            if (_calendarWindow != null) _calendarWindow.RefreshDisplay();
         }
 
-        void SnapToEdges()
+        public void ApplySettings(AppSettings settings, bool save)
         {
-            // 拖到另一块屏幕后按那块屏重新计算大小
-            ApplyScale();
-            var wa = CurrentWorkArea();
-            const double d = 18;
-            if (Math.Abs(Left - wa.Left) < d) Left = wa.Left;
-            if (Math.Abs(Top - wa.Top) < d) Top = wa.Top;
-            if (Math.Abs(Left + ActualWidth - wa.Right) < d) Left = wa.Right - ActualWidth;
-            if (Math.Abs(Top + ActualHeight - wa.Bottom) < d) Top = wa.Bottom - ActualHeight;
+            var previous = _s;
+            _s = settings;
+            if (_s.EdgeMode == 0) _s.DockEdge = 0;
+            if (_s.EdgeMode != previous.EdgeMode) _edgeOpen = false;
+            _schedule = new WorkSchedule(_s);
+            if (_s.Quotes != previous.Quotes) _quotes = _s.QuoteList();
+            if (_s.Wishlist != previous.Wishlist) _wishes = _s.WishItems();
+            _today = null; _month = null;
+            ApplyMode(true);
+            if (save) Persist();
+            if (_calendarWindow != null) _calendarWindow.RefreshDisplay();
         }
 
-        void ToggleMini()
-        {
-            double right = Left + ActualWidth;
-            _s.Mini = !_s.Mini;
-            ApplyVisual(_s);
-            Tick(true);
-            UpdateLayout();
-            // 窗口贴在右侧时，以右边缘为锚点收放
-            if (right >= CurrentWorkArea().Right - 30) Left = right - ActualWidth;
-            KeepOnScreen();
-            SavePosition();
-        }
+        void ToggleMini() { _s.Mini = !_s.Mini; ApplyMode(true); Persist(); }
 
-        void ToggleMask() { _s.Masked = !_s.Masked; ApplyMask(); Tick(true); _s.Save(); }
+        void ToggleMask()
+        {
+            _s.Masked = !_s.Masked;
+            if (_s.Masked)
+            {
+                ClearRewards();
+                if (_fullNumber != null)
+                {
+                    _fullNumber.Visibility = Visibility.Collapsed;
+                    _monthText.Text = "本月累计  ****    ›  出勤月历"; SetLine(_detailText, ""); SetLine(_quote, "");
+                    _quoteButton.ToolTip = null;
+                }
+                if (_miniNumber != null) _miniNumber.Visibility = Visibility.Collapsed;
+            }
+            Tick(false);
+            if (_calendarWindow != null) _calendarWindow.RefreshPrivacy();
+            if (_settingsWindow != null) _settingsWindow.RefreshPrivacy();
+            Persist();
+        }
 
         void ToggleClickThrough()
         {
             _s.ClickThrough = !_s.ClickThrough;
-            Native.SetExStyle(this, Native.WS_EX_TRANSPARENT, _s.ClickThrough);
-            _s.Save();
-            Notify(_s.ClickThrough ? "鼠标穿透已开启" : "鼠标穿透已关闭",
-                _s.ClickThrough ? "窗口不再响应鼠标，按 Ctrl+Alt+T 或托盘菜单恢复。" : "可以拖动和点击窗口了。");
+            ApplyClickThrough(); Persist();
+            Notify(_s.ClickThrough ? "鼠标穿透已开启" : "鼠标穿透已关闭", _s.ClickThrough ?
+                "按 " + ThroughKey + " 或使用试用版托盘菜单关闭；贴边把手仍可用。" : "可以拖动和点击窗口了。");
         }
 
-        void ToggleVisible() { if (IsVisible) HideToTray(); else ShowFromTray(); }
-        void HideToTray() { Hide(); }
+        void RecoverPlacement()
+        {
+            _s.ClickThrough = false; _s.DockEdge = 0; _s.DisplayDevice = Forms.Screen.PrimaryScreen.DeviceName;
+            _s.NormalX = .94; _s.NormalY = .08;
+            ShowFromTray(); Persist();
+        }
+
+        void ToggleVisible() { if (_trayHidden || !IsVisible || _gripped) ShowFromTray(); else HideToTray(); }
+
+        void HideToTray()
+        {
+            _trayHidden = true; _edgeOpen = false;
+            SetRendering(false); _dockWatch.Stop();
+            Hide(); Tick(false);
+        }
 
         void ShowFromTray()
         {
-            Show();
+            _trayHidden = false;
+            _edgeOpen = _s.EdgeMode == 2 && Dock != Edge.None;
+            _outsideSince = default(DateTime);
+            ApplyMode(false);
+            if (!IsVisible) Show();
             if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
-            Activate();
-            Tick(true);
+            Tick(false); RestorePlacement();
         }
 
         void OpenSettings()
         {
-            if (_settingsWin != null) { _settingsWin.Activate(); return; }
-            _settingsWin = new SettingsWindow(_s.Clone(), this);
-            _settingsWin.Closed += (o, e) => _settingsWin = null;
-            _settingsWin.Show();
-            _settingsWin.Activate();
+            if (_settingsWindow != null) { _settingsWindow.Activate(); return; }
+            _settingsWindow = new SettingsWindow(_s.Clone(), this);
+            _settingsWindow.Closed += (s, e) => _settingsWindow = null;
+            _settingsWindow.Show();
         }
 
-        public AppSettings Current { get { return _s; } }
+        void OpenCalendar()
+        {
+            if (_calendarWindow != null) { _calendarWindow.RefreshDisplay(); _calendarWindow.Activate(); return; }
+            _calendarWindow = new AttendanceWindow(this, Now().Date);
+            _calendarWindow.Closed += (s, e) => _calendarWindow = null;
+            _calendarWindow.Show();
+        }
+
+        string Report()
+        {
+            var now = Now();
+            var day = _schedule.Plan(now.Date, _book.Read(now.Date));
+            var r = day.At(now);
+            string text = AppTitle() + " / " + now.ToString("yyyy-MM-dd") + "\n状态：" +
+                (day.AllOnLeave ? "全天请假" : StateLabel(r.State)) + "\n计薪工时：" + (r.PaidElapsed / 3600).ToString("0.##") + " 小时";
+            if (_s.Masked) return text + "\n金额：已隐藏";
+            var month = new MonthPlan(_schedule, _book, now.Date, now.Date);
+            return text + "\n今日已赚：" + _s.Currency + r.Earned.ToString("N2") +
+                "\n本月累计（常规计薪估算）：" + _s.Currency + month.ToDate(r).ToString("N2");
+        }
 
         void CopyReport()
         {
-            var now = Now();
-            var r = Engine.Compute(_s, now);
-            string c = _s.Currency;
-            string txt = "【" + _title.Text + " · 今日战报】" + now.ToString("yyyy-MM-dd") + "\n" +
-                "状态：" + _status.Text + "\n今日已赚：" + c + r.Earned.ToString("F2") + " / " + c + r.DailyPay.ToString("F2") +
-                "（进度 " + (r.Progress * 100).ToString("F1") + "%）\n" + "时薪：" + c + r.HourlyPay.ToString("F2") + "\n" + _wish.Text;
-            try { Clipboard.SetText(txt); Notify("战报已复制", "可以直接粘贴给同事了。"); } catch { }
+            try { Clipboard.SetText(Report()); Notify("战报已复制", _s.Masked ? "本次未复制薪资金额。" : "可以直接粘贴。"); }
+            catch (System.Runtime.InteropServices.ExternalException) { Notify("复制失败", "剪贴板正被占用，请稍后重试。"); }
         }
 
-        void ExitApp()
+        void ShowLicense()
         {
-            _exiting = true;
-            SavePosition();
-            _tray.Visible = false;
-            _tray.Dispose();
-            var h = new WindowInteropHelper(this).Handle;
-            for (int i = 1; i <= 3; i++) Native.UnregisterHotKey(h, i);
+            using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("NiuMa.LICENSE"))
+            using (var reader = new StreamReader(stream))
+                MessageBox.Show(reader.ReadToEnd(), "开源许可证 · MIT", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+
+        void Notify(string title, string text)
+        {
+            if (_tray != null) _tray.ShowBalloonTip(5000, title, text, Forms.ToolTipIcon.Info);
+        }
+
+        void Persist()
+        {
+            if (!_saveSettings(_s)) Notify("试用版设置未保存", "请检查试用版设置目录是否可写。");
+        }
+
+        internal void ExitApp()
+        {
+            if (_exiting) return;
+            if (_calendarWindow != null) { _calendarWindow.Close(); if (_calendarWindow != null) return; }
+            if (_settingsWindow != null) _settingsWindow.Close();
+            _exiting = true; Persist();
+            _tick.Stop(); _dockWatch.Stop(); SetRendering(false);
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= DisplayChanged;
+            Microsoft.Win32.SystemEvents.TimeChanged -= TimeChanged;
+            _tray.Visible = false; _tray.Dispose();
+            for (int i = 1; i <= 3; i++) Native.UnregisterHotKey(Placement.Handle(this), i);
             Application.Current.Shutdown();
         }
     }

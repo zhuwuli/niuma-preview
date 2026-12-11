@@ -1,4 +1,18 @@
-<img width="924" height="1020" alt="image" src="https://github.com/user-attachments/assets/f4c85b4b-0717-4797-882d-52b963491031" /># 牛马脱敏器
+# 努力搬砖 · 试用版
+
+本项目改编自 [feiyuaq/niuma（牛马脱敏器）](https://github.com/feiyuaq/niuma)，原作者：[feiyuaq](https://github.com/feiyuaq)。保留原项目的 [MIT 许可证和版权声明](LICENSE)。
+
+这是一个 Windows 桌面实时计薪挂件。试用版新增出勤月历、批量调休与补班、月度心愿和可定制的悬浮窗显示；设置和月历记录独立于原版。
+
+## 试用版源码与构建
+
+- 源码位于 [src](src)，自动检查位于 [tests](tests)。
+- 在 Windows 的项目目录运行 `powershell -ExecutionPolicy Bypass -File .\build.ps1`，生成 `NiuMaPreview.exe`。
+- 构建、测试和计薪口径说明见 [PREVIEW.md](PREVIEW.md)。本地薪资设置与月历数据不随源码发布。
+
+## 原项目说明
+
+以下为原版说明。原版截图与发布包请访问上方的原项目链接。
 
 一个 Windows 桌面悬浮窗小工具：实时显示你今天上班已经赚了多少钱，数字平滑滚动，精确到小数点后 5 位。
 

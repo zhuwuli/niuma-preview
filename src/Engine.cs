@@ -3,136 +3,217 @@ using System.Collections.Generic;
 
 namespace NiuMa
 {
-    public enum WorkState { RestDay, BeforeWork, Working, Lunch, AfterWork, Overtime }
+    public enum WorkState { RestDay, BeforeWork, Working, Lunch, Leave, AfterWork, Overtime }
 
-    public class Snapshot
+    public sealed class Snapshot
     {
         public WorkState State;
-        public double Earned;          // 今日已赚
-        public double Speed;           // 元/秒
-        public double DailyPay;
-        public double HourlyPay;
-        public double PaidSeconds;     // 今日应计薪秒数
-        public double PaidElapsed;     // 今日已计薪秒数
-        public double OvertimeSeconds;
-        public double SecondsToNext;   // 距离下一个节点（上班/下班/午休结束）
-        public double Progress;        // 0..1
+        public double Earned, RegularEarned, Speed, DailyPay, HourlyPay, PaidSeconds, PaidElapsed;
+        public double OvertimeSeconds, SecondsToNext, Progress, AnimationSeconds;
+    }
+
+    public sealed class WorkSchedule
+    {
+        readonly bool[] _week;
+        public readonly int Start, End, LunchStart, LunchEnd;
+        public readonly decimal DailyPay;
+        public readonly double OvertimeMultiplier;
+
+        public WorkSchedule(AppSettings settings)
+        {
+            _week = settings.WorkDaySet();
+            Start = (int)AppSettings.Time(settings.StartTime, TimeSpan.FromHours(10)).TotalMinutes;
+            End = (int)AppSettings.Time(settings.EndTime, TimeSpan.FromHours(19)).TotalMinutes;
+            if (Start >= End) { Start = 10 * 60; End = 19 * 60; }
+            if (settings.LunchEnabled)
+            {
+                int a = (int)AppSettings.Time(settings.LunchStart, TimeSpan.FromHours(12)).TotalMinutes;
+                int b = (int)AppSettings.Time(settings.LunchEnd, TimeSpan.FromHours(13)).TotalMinutes;
+                if (a >= Start && b <= End && a < b && b - a < End - Start) { LunchStart = a; LunchEnd = b; }
+            }
+            DailyPay = (decimal)settings.DailyPay();
+            OvertimeMultiplier = settings.Overtime && !double.IsNaN(settings.OvertimeRate)
+                ? Math.Max(0, Math.Min(10, settings.OvertimeRate)) : 0;
+        }
+
+        public bool IsScheduled(DateTime day) { return _week[(int)day.DayOfWeek]; }
+
+        public bool IsWorkDay(DateTime day, DayRecord record)
+        {
+            return record == null || record.Kind == DayOverride.Schedule ? IsScheduled(day) : record.Kind == DayOverride.Work;
+        }
+
+        static double Overlap(double from, double to, double start, double end)
+        {
+            return Math.Max(0, Math.Min(to, end) - Math.Max(from, start));
+        }
+
+        public double PaidBetween(double from, double to)
+        {
+            return Overlap(from, to, Start * 60, End * 60) - Overlap(from, to, LunchStart * 60, LunchEnd * 60);
+        }
+
+        public int SplitShift()
+        {
+            int half = (int)Math.Ceiling(PaidBetween(0, 86400) / 120.0);
+            int split = Start + half;
+            if (LunchEnd > LunchStart && split > LunchStart) split += LunchEnd - LunchStart;
+            return Math.Min(End, split);
+        }
+
+        public DayPlan Plan(DateTime day, DayRecord record) { return new DayPlan(this, day.Date, record); }
+    }
+
+    public sealed class DayPlan
+    {
+        static readonly LeavePeriod[] NoLeaves = new LeavePeriod[0];
+        readonly WorkSchedule _shift;
+        readonly IList<LeavePeriod> _leaves;
+        readonly double _basePaidSeconds, _creditRate;
+        public readonly DateTime Date;
+        public readonly bool IsWorkDay, AllOnLeave;
+        public readonly double LeaveSeconds, UnpaidSeconds, PaidSeconds;
+        public readonly decimal FullPay, FixedDeduction;
+
+        internal DayPlan(WorkSchedule shift, DateTime date, DayRecord record)
+        {
+            _shift = shift;
+            Date = date;
+            IsWorkDay = shift.IsWorkDay(date, record);
+            _basePaidSeconds = shift.PaidBetween(0, 86400);
+            _leaves = record == null ? (IList<LeavePeriod>)NoLeaves : record.Leaves;
+            if (!IsWorkDay) return;
+            foreach (var leave in _leaves)
+            {
+                var covered = shift.PaidBetween(leave.Start * 60, leave.End * 60);
+                if (covered == 0) continue;
+                LeaveSeconds += covered;
+                if (leave.Pay == LeavePay.Unpaid) UnpaidSeconds += covered;
+                if (leave.Pay == LeavePay.Fixed) FixedDeduction += leave.Deduction;
+            }
+            AllOnLeave = LeaveSeconds >= _basePaidSeconds;
+            PaidSeconds = Math.Max(0, _basePaidSeconds - UnpaidSeconds);
+            var gross = _basePaidSeconds == 0 ? 0 : shift.DailyPay * (decimal)PaidSeconds / (decimal)_basePaidSeconds;
+            FullPay = Math.Max(0, gross - FixedDeduction);
+            // Spread fixed deductions over credited hours so the live total never jumps backwards.
+            _creditRate = PaidSeconds > 0 ? (double)FullPay / PaidSeconds : 0;
+        }
+
+        double CreditedUntil(double seconds)
+        {
+            double work = _shift.PaidBetween(0, seconds);
+            foreach (var leave in _leaves)
+            {
+                if (leave.Start * 60 >= seconds) break;
+                if (leave.Pay == LeavePay.Unpaid)
+                    work -= _shift.PaidBetween(leave.Start * 60, Math.Min(seconds, leave.End * 60));
+            }
+            return Math.Max(0, work);
+        }
+
+        public double SecondsUntilSwitch(DateTime now)
+        {
+            double t = now.TimeOfDay.TotalSeconds;
+            double next = 86400;
+            if (!IsWorkDay) return next - t;
+            AdvanceBoundary(ref next, t, _shift.Start * 60);
+            AdvanceBoundary(ref next, t, _shift.End * 60);
+            AdvanceBoundary(ref next, t, _shift.LunchStart * 60);
+            AdvanceBoundary(ref next, t, _shift.LunchEnd * 60);
+            foreach (var leave in _leaves)
+            {
+                AdvanceBoundary(ref next, t, leave.Start * 60);
+                AdvanceBoundary(ref next, t, leave.End * 60);
+            }
+            return next - t;
+        }
+
+        static void AdvanceBoundary(ref double next, double now, double boundary)
+        {
+            if (boundary > now && boundary < next) next = boundary;
+        }
+
+        public Snapshot At(DateTime now)
+        {
+            double t = now.TimeOfDay.TotalSeconds;
+            double baseRate = _basePaidSeconds > 0 ? (double)_shift.DailyPay / _basePaidSeconds : 0;
+            var r = new Snapshot { DailyPay = (double)FullPay, HourlyPay = baseRate * 3600, PaidSeconds = PaidSeconds };
+            if (!IsWorkDay) { r.State = WorkState.RestDay; return r; }
+            r.PaidElapsed = CreditedUntil(t);
+            r.Earned = r.RegularEarned = t >= _shift.End * 60 ? (double)FullPay : r.PaidElapsed * _creditRate;
+            r.Progress = PaidSeconds > 0 ? Math.Min(1, r.PaidElapsed / PaidSeconds) : 0;
+            r.AnimationSeconds = SecondsUntilSwitch(now);
+            if (t < _shift.Start * 60)
+            {
+                r.State = AllOnLeave ? WorkState.Leave : WorkState.BeforeWork;
+                r.SecondsToNext = _shift.Start * 60 - t;
+            }
+            else if (t >= _shift.End * 60)
+            {
+                if (_shift.OvertimeMultiplier > 0 && !AllOnLeave)
+                {
+                    r.State = WorkState.Overtime;
+                    r.OvertimeSeconds = t - _shift.End * 60;
+                    r.Speed = baseRate * _shift.OvertimeMultiplier;
+                    r.Earned += r.OvertimeSeconds * r.Speed;
+                }
+                else r.State = AllOnLeave ? WorkState.Leave : WorkState.AfterWork;
+            }
+            else if (t >= _shift.LunchStart * 60 && t < _shift.LunchEnd * 60)
+            {
+                r.State = AllOnLeave ? WorkState.Leave : WorkState.Lunch;
+                r.SecondsToNext = _shift.LunchEnd * 60 - t;
+            }
+            else
+            {
+                foreach (var leave in _leaves)
+                {
+                    if (t < leave.Start * 60) break;
+                    if (t >= leave.End * 60) continue;
+                    r.State = WorkState.Leave;
+                    r.SecondsToNext = Math.Min(_shift.End * 60, leave.End * 60) - t;
+                    r.Speed = leave.Pay == LeavePay.Unpaid ? 0 : _creditRate;
+                    return r;
+                }
+                r.State = WorkState.Working;
+                r.Speed = _creditRate;
+                r.SecondsToNext = _shift.End * 60 - t;
+            }
+            return r;
+        }
+    }
+
+    public sealed class MonthPlan
+    {
+        public readonly decimal Completed, Projected;
+        public readonly int EstimatedDays;
+        public readonly bool HasToday;
+
+        public MonthPlan(WorkSchedule schedule, AttendanceBook book, DateTime month, DateTime today)
+        {
+            today = today.Date;
+            HasToday = month.Year == today.Year && month.Month == today.Month;
+            int count = DateTime.DaysInMonth(month.Year, month.Month);
+            for (int i = 1; i <= count; i++)
+            {
+                var date = new DateTime(month.Year, month.Month, i);
+                var record = book.Read(date);
+                var day = schedule.Plan(date, record);
+                Projected += day.FullPay;
+                if (date < today)
+                {
+                    Completed += day.FullPay;
+                    if (record == null && day.IsWorkDay) EstimatedDays++;
+                }
+            }
+        }
+
+        public decimal ToDate(Snapshot today) { return Completed + (HasToday && today != null ? (decimal)today.RegularEarned : 0); }
     }
 
     public static class Engine
     {
-        public static string DateKey(DateTime d) { return d.ToString("yyyy-MM-dd"); }
-
-        public static bool IsWorkDay(AppSettings s, DateTime date)
-        {
-            if (s.OverrideMode != 0 && s.OverrideDate == DateKey(date)) return s.OverrideMode == 2;
-            return s.WorkDaySet()[(int)date.DayOfWeek];
-        }
-
-        static double Overlap(double a, double b, double t)
-        {
-            return Math.Max(0, Math.Min(b, t) - a);
-        }
-
-        struct Sched { public double S, E, LS, LE; public bool Lunch; }
-
-        static Sched GetSched(AppSettings s)
-        {
-            var sc = new Sched();
-            sc.S = AppSettings.Time(s.StartTime, new TimeSpan(10, 0, 0)).TotalSeconds;
-            sc.E = AppSettings.Time(s.EndTime, new TimeSpan(19, 0, 0)).TotalSeconds;
-            if (sc.E <= sc.S) sc.E = sc.S + 1;
-            if (s.LunchEnabled)
-            {
-                sc.LS = Math.Max(sc.S, AppSettings.Time(s.LunchStart, new TimeSpan(12, 0, 0)).TotalSeconds);
-                sc.LE = Math.Min(sc.E, AppSettings.Time(s.LunchEnd, new TimeSpan(13, 0, 0)).TotalSeconds);
-                sc.Lunch = sc.LE > sc.LS && (sc.LE - sc.LS) < (sc.E - sc.S);
-            }
-            return sc;
-        }
-
-        static double PaidUntil(Sched sc, double t)
-        {
-            double v = Math.Min(Overlap(sc.S, sc.E, t), sc.E - sc.S);
-            if (sc.Lunch) v -= Math.Min(Overlap(sc.LS, sc.LE, t), sc.LE - sc.LS);
-            return Math.Max(0, v);
-        }
-
-        public static double PaidSecondsPerDay(AppSettings s)
-        {
-            var sc = GetSched(s);
-            return PaidUntil(sc, 86400);
-        }
-
-        public static Snapshot Compute(AppSettings s, DateTime now)
-        {
-            var r = new Snapshot();
-            var sc = GetSched(s);
-            double t = (now - now.Date).TotalSeconds;
-            r.DailyPay = s.DailyPay();
-            r.PaidSeconds = PaidUntil(sc, 86400);
-            double rate = r.PaidSeconds > 0 ? r.DailyPay / r.PaidSeconds : 0;
-            r.HourlyPay = rate * 3600;
-
-            if (!IsWorkDay(s, now))
-            {
-                r.State = WorkState.RestDay;
-                return r;
-            }
-
-            r.PaidElapsed = PaidUntil(sc, t);
-            r.Earned = rate * r.PaidElapsed;
-            r.Progress = r.PaidSeconds > 0 ? r.PaidElapsed / r.PaidSeconds : 0;
-
-            if (t < sc.S)
-            {
-                r.State = WorkState.BeforeWork;
-                r.SecondsToNext = sc.S - t;
-            }
-            else if (sc.Lunch && t >= sc.LS && t < sc.LE)
-            {
-                r.State = WorkState.Lunch;
-                r.SecondsToNext = sc.LE - t;
-            }
-            else if (t < sc.E)
-            {
-                r.State = WorkState.Working;
-                r.Speed = rate;
-                r.SecondsToNext = sc.E - t;
-            }
-            else if (s.Overtime)
-            {
-                r.State = WorkState.Overtime;
-                r.OvertimeSeconds = t - sc.E;
-                r.Speed = rate * s.OvertimeRate;
-                r.Earned += r.OvertimeSeconds * r.Speed;
-            }
-            else
-            {
-                r.State = WorkState.AfterWork;
-            }
-            return r;
-        }
-
-        // 剩余计薪秒数（用于心愿单预估）
-        public static double PaidRemaining(Snapshot r) { return Math.Max(0, r.PaidSeconds - r.PaidElapsed); }
-
-        public static double MonthEarned(AppSettings s, DateTime now, double todayEarned)
-        {
-            double sum = 0, daily = s.DailyPay();
-            for (var d = new DateTime(now.Year, now.Month, 1); d < now.Date; d = d.AddDays(1))
-                if (IsWorkDay(s, d)) sum += daily;
-            return sum + todayEarned;
-        }
-
-        public static double MonthTotal(AppSettings s, DateTime now)
-        {
-            double sum = 0, daily = s.DailyPay();
-            int days = DateTime.DaysInMonth(now.Year, now.Month);
-            for (int i = 1; i <= days; i++)
-                if (IsWorkDay(s, new DateTime(now.Year, now.Month, i))) sum += daily;
-            return sum;
-        }
+        public static double PaidSecondsPerDay(AppSettings settings) { return new WorkSchedule(settings).PaidBetween(0, 86400); }
 
         public static int DaysToPayDay(AppSettings s, DateTime now)
         {
@@ -147,57 +228,14 @@ namespace NiuMa
             return (int)(target - today).TotalDays;
         }
 
-        public static string Duration(double sec, bool withSeconds)
+        public static string Duration(double sec, bool seconds)
         {
-            if (sec < 0) sec = 0;
-            long total = (long)Math.Floor(sec);
-            long h = total / 3600, m = total % 3600 / 60, ss = total % 60;
-            if (withSeconds)
-            {
-                if (h > 0) return h + "小时" + m.ToString("00") + "分" + ss.ToString("00") + "秒";
-                if (m > 0) return m + "分" + ss.ToString("00") + "秒";
-                return ss + "秒";
-            }
-            if (h > 0) return h + " 小时 " + m + " 分";
-            if (m > 0) return m + " 分钟";
-            return "不到 1 分钟";
+            long n = (long)Math.Floor(Math.Max(0, sec));
+            long h = n / 3600, m = n / 60 % 60, s = n % 60;
+            if (h > 0) return h + " 小时 " + m.ToString("00") + " 分" + (seconds ? " " + s.ToString("00") + " 秒" : "");
+            if (m > 0) return m + " 分" + (seconds ? " " + s.ToString("00") + " 秒" : "");
+            return seconds ? s + " 秒" : "不到 1 分钟";
         }
 
-        public static string WishText(AppSettings s, Snapshot r)
-        {
-            var items = s.WishItems();
-            if (items.Count == 0) return "";
-            string best = null, next = null;
-            double nextPrice = 0;
-            foreach (var it in items)
-            {
-                if (it.Value <= r.Earned) best = it.Key;
-                else { next = it.Key; nextPrice = it.Value; break; }
-            }
-            string bestOfDay = null;
-            foreach (var it in items) if (it.Value <= r.DailyPay) bestOfDay = it.Key;
-
-            switch (r.State)
-            {
-                case WorkState.RestDay:
-                    return "休息日，花钱的事交给明天的自己。";
-                case WorkState.BeforeWork:
-                    return bestOfDay != null ? "今天搬完砖，能换" + bestOfDay + "。" : "今天也是为梦想窝囊的一天。";
-                case WorkState.Working:
-                case WorkState.Lunch:
-                case WorkState.Overtime:
-                    if (next != null && r.Speed > 0)
-                    {
-                        double need = (nextPrice - r.Earned) / r.Speed;
-                        if (r.State == WorkState.Overtime || need <= PaidRemaining(r))
-                            return "再过 " + Duration(need, false) + "，" + next + "就赚回来了。";
-                    }
-                    if (best != null) return "今天已经赚到" + best + "了，稳住。";
-                    if (next != null) return "离" + next + "还差 " + s.Currency + (nextPrice - r.Earned).ToString("0.00") + "。";
-                    return "";
-                default:
-                    return best != null ? "今天赚到了" + best + "，收工！" : "今天收工，辛苦了。";
-            }
-        }
     }
 }

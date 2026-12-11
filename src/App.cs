@@ -11,9 +11,9 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
 [assembly: TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
-[assembly: AssemblyTitle("牛马脱敏器")]
-[assembly: AssemblyProduct("牛马脱敏器")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyTitle("努力搬砖 · 试用版")]
+[assembly: AssemblyProduct("努力搬砖 · 试用版")]
+[assembly: AssemblyVersion("1.3.0.0")]
 
 namespace NiuMa
 {
@@ -23,7 +23,7 @@ namespace NiuMa
         public static void Main()
         {
             bool created;
-            using (var mutex = new Mutex(true, "NiuMaTuoMinQi_SingleInstance", out created))
+            using (var mutex = new Mutex(true, AppSettings.PreviewId + "_SingleInstance", out created))
             {
                 if (!created)
                 {
@@ -33,8 +33,12 @@ namespace NiuMa
                 var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
                 app.DispatcherUnhandledException += (s, e) =>
                 {
-                    try { File.AppendAllText(Path.Combine(AppSettings.Dir, "error.log"), DateTime.Now + "  " + e.Exception + "\r\n\r\n"); } catch { }
-                    e.Handled = true;
+                    try
+                    {
+                        Directory.CreateDirectory(AppSettings.Dir);
+                        File.AppendAllText(Path.Combine(AppSettings.Dir, "error.log"), DateTime.Now + " " + e.Exception + "\r\n");
+                    }
+                    catch { }
                 };
                 var win = new MainWindow(AppSettings.Load());
                 win.Show();
@@ -45,7 +49,7 @@ namespace NiuMa
 
     public static class Native
     {
-        public static readonly int ShowMeMessage = RegisterWindowMessage("NiuMaTuoMinQi_ShowMe");
+        public static readonly int ShowMeMessage = RegisterWindowMessage(AppSettings.PreviewId + "_ShowMe");
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int RegisterWindowMessage(string s);
         [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr w, IntPtr l);
@@ -59,7 +63,7 @@ namespace NiuMa
         public const int WS_EX_TOOLWINDOW = 0x80;
         public const int WS_EX_LAYERED = 0x80000;
         public const int WM_HOTKEY = 0x0312;
-        public const uint MOD_ALT = 1, MOD_CONTROL = 2, MOD_NOREPEAT = 0x4000;
+        public const uint MOD_CONTROL = 2, MOD_SHIFT = 4, MOD_NOREPEAT = 0x4000;
 
         public static void SetExStyle(Window w, int flag, bool on)
         {
@@ -108,27 +112,24 @@ namespace NiuMa
         {
             try
             {
-                var bi = new BitmapImage();
-                bi.BeginInit();
-                bi.CacheOption = BitmapCacheOption.OnLoad;
-                bi.DecodePixelWidth = 900;
-                if (!string.IsNullOrEmpty(path) && File.Exists(path)) bi.UriSource = new Uri(path);
-                else
+                using (var stream = !string.IsNullOrEmpty(path) && File.Exists(path) ? File.OpenRead(path) : Res("beij.png"))
                 {
-                    string local = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "beij.png");
-                    if (File.Exists(local)) bi.UriSource = new Uri(local);
-                    else bi.StreamSource = Res("beij.png");
+                    var bi = new BitmapImage();
+                    bi.BeginInit();
+                    bi.CacheOption = BitmapCacheOption.OnLoad;
+                    bi.DecodePixelWidth = 700;
+                    bi.StreamSource = stream;
+                    bi.EndInit();
+                    bi.Freeze();
+                    return bi;
                 }
-                bi.EndInit();
-                bi.Freeze();
-                return bi;
             }
             catch { return null; }
         }
 
         public static System.Drawing.Icon AppIcon()
         {
-            try { using (var s = Res("app.ico")) return new System.Drawing.Icon(s); }
+            try { using (var s = Res("app.ico")) using (var icon = new System.Drawing.Icon(s)) return (System.Drawing.Icon)icon.Clone(); }
             catch { return System.Drawing.SystemIcons.Application; }
         }
 
@@ -136,10 +137,13 @@ namespace NiuMa
         {
             try
             {
-                var dec = new IconBitmapDecoder(Res("app.ico"), BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
-                BitmapFrame best = dec.Frames[0];
-                foreach (var f in dec.Frames) if (f.PixelWidth >= 64 && f.PixelWidth < 256) best = f;
-                return best;
+                using (var stream = Res("app.ico"))
+                {
+                    var dec = new IconBitmapDecoder(stream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+                    BitmapFrame best = dec.Frames[0];
+                    foreach (var f in dec.Frames) if (f.PixelWidth >= 64 && f.PixelWidth < 256) best = f;
+                    return best;
+                }
             }
             catch { return null; }
         }

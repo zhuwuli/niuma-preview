@@ -9,7 +9,9 @@ namespace NiuMa
 {
     public class AppSettings
     {
-        public string AppName = "牛马脱敏器";
+        public const string DefaultAppName = "努力搬砖 · 试用版";
+        public const string PreviewId = "NiuMaAttendancePreview";
+        public string AppName = DefaultAppName;
         public int SalaryMode = 0;          // 0 日薪, 1 月薪
         public double Amount = 100;
         public double MonthDays = 21.75;
@@ -35,16 +37,26 @@ namespace NiuMa
         public int PayDay = 10;
         public bool OffWorkNotify = true;
         public string BgPath = "";
-        public double Left = double.NaN;
-        public double Top = double.NaN;
-        public string OverrideDate = "";
-        public int OverrideMode = 0;        // 0 正常, 1 今天休息, 2 今天上班
+        public int EdgeMode = 1;            // 0 off, 1 snap, 2 retract
+        public int DockEdge;
+        public string DisplayDevice = "";
+        public double NormalX = 1;
+        public double NormalY = 0.06;
+        public double EdgeAnchor = 0.25;
+        public bool ShowDailyWish = true;
+        public bool ShowMonthlyWish = true;
+        public bool ShowProgress = true;
+        public bool ShowMonthSummary = true;
+        public bool ShowEarningRate = true;
+        public bool ShowPayday = true;
+        public bool ShowQuote = true;
+        public string MonthlyWish = "";
         public string Wishlist = "一瓶可乐=3\n一个煎饼果子=8\n一杯奶茶=15\n一份猪脚饭=22\n一杯咖啡=30\n一张电影票=45\n一件T恤=79\n一顿火锅=120\n一双球鞋=399";
         public string Quotes = "摸鱼不是偷懒，是在给老板省电。\n工资不多，但每一秒都在到账。\n上班是为了下班，下班是为了明天还能上班。\n今天的你，又为老板的新车贡献了一个轮毂。\n别慌，钱在路上，人在工位。\n带薪如厕，是打工人最后的倔强。\n只要我不努力，老板就过不上他想要的生活。\n工作是老板的，命是自己的。\n再坚持一下，离下班又近了一秒。\n今日份的牛马已上线，正在稳定产出。";
 
         public static string Dir
         {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "NiuMaTuoMinQi"); }
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), PreviewId); }
         }
         public static string FilePath { get { return Path.Combine(Dir, "settings.ini"); } }
 
@@ -52,8 +64,9 @@ namespace NiuMa
 
         public double DailyPay()
         {
-            if (SalaryMode == 1) return MonthDays > 0 ? Amount / MonthDays : 0;
-            return Amount;
+            double pay = double.IsNaN(Amount) || double.IsInfinity(Amount) ? 0 : Math.Max(0, Math.Min(1e9, Amount));
+            if (SalaryMode == 1) return MonthDays >= 1 && MonthDays <= 31 ? pay / MonthDays : 0;
+            return pay;
         }
 
         public bool[] WorkDaySet()
@@ -85,21 +98,7 @@ namespace NiuMa
             return TryParseTime(s, out t) ? t : fallback;
         }
 
-        public List<KeyValuePair<string, double>> WishItems()
-        {
-            var list = new List<KeyValuePair<string, double>>();
-            foreach (var line in (Wishlist ?? "").Split('\n'))
-            {
-                var l = line.Trim().Replace('＝', '=');
-                int i = l.LastIndexOf('=');
-                double price;
-                if (i <= 0) continue;
-                if (double.TryParse(l.Substring(i + 1).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out price) && price > 0)
-                    list.Add(new KeyValuePair<string, double>(l.Substring(0, i).Trim(), price));
-            }
-            list.Sort((a, b) => a.Value.CompareTo(b.Value));
-            return list;
-        }
+        internal List<WishItem> WishItems() { return WishItem.Parse(Wishlist); }
 
         public string[] QuoteList()
         {
@@ -120,11 +119,10 @@ namespace NiuMa
             return sb.ToString();
         }
 
-        public void Save()
+        public bool Save()
         {
             try
             {
-                Directory.CreateDirectory(Dir);
                 var sb = new StringBuilder();
                 foreach (var f in typeof(AppSettings).GetFields(BindingFlags.Public | BindingFlags.Instance))
                 {
@@ -132,9 +130,10 @@ namespace NiuMa
                     string s = v is double ? ((double)v).ToString("R", CultureInfo.InvariantCulture) : Convert.ToString(v, CultureInfo.InvariantCulture);
                     sb.Append(f.Name).Append('=').Append(Esc(s ?? "")).Append("\r\n");
                 }
-                File.WriteAllText(FilePath, sb.ToString(), Encoding.UTF8);
+                LocalData.Write(FilePath, sb.ToString());
+                return true;
             }
-            catch { }
+            catch { return false; }
         }
 
         public static AppSettings Load()

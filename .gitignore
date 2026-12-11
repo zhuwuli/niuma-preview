@@ -1,0 +1,7 @@
+/*.exe
+/*.pdb
+/test-runs/
+/settings.ini
+/settings.ini.*
+/attendance.db
+/attendance.db.*

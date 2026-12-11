@@ -1,0 +1,368 @@
+using System;
+using System.Drawing;
+using System.IO;
+using System.Reflection;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using NiuMa;
+
+internal static class PreviewTests
+{
+    static readonly DateTime Monday = new DateTime(2026, 12, 7);
+    static readonly DateTime Today = new DateTime(2026, 12, 9, 13, 0, 0);
+    static int _checks;
+
+    static void Check(bool condition, string name)
+    {
+        _checks++;
+        if (!condition) throw new Exception(name);
+        Console.WriteLine("PASS  " + name);
+    }
+
+    static void Money(double amount, double value, string name) { Check(Math.Abs(amount - value) < .00001, name + " (" + amount + ")"); }
+    static T Field<T>(object obj, string name) { return (T)obj.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance).GetValue(obj); }
+    static object Invoke(object obj, string name, params object[] args)
+    {
+        try { return obj.GetType().GetMethod(name, BindingFlags.NonPublic | BindingFlags.Instance).Invoke(obj, args); }
+        catch (TargetInvocationException e) { throw e.InnerException; }
+    }
+
+    static AppSettings Fixture()
+    {
+        return new AppSettings { Amount = 800, StartTime = "09:00", EndTime = "18:00", LunchEnabled = true,
+            LunchStart = "12:00", LunchEnd = "13:00", Topmost = false, OffWorkNotify = false };
+    }
+
+    static LeavePeriod Period(int from, int until, LeavePay pay, decimal deduction = 0)
+    {
+        return new LeavePeriod { Start = from, End = until, Pay = pay, Deduction = deduction };
+    }
+
+    static void Core(string folder)
+    {
+        var settings = Fixture();
+        var schedule = new WorkSchedule(settings);
+        var record = new DayRecord();
+        record.Leaves.Add(Period(11 * 60, 14 * 60, LeavePay.Unpaid));
+        var day = schedule.Plan(Monday, record);
+        Money(day.PaidSeconds / 3600, 6, "lunch isn't deducted twice");
+        Check(day.FullPay == 600m, "partial unpaid leave");
+        var duringLeave = day.At(Monday.AddHours(11.5));
+        Money(duringLeave.Earned, 200, "earning pauses before lunch");
+        Check(duringLeave.State == WorkState.Leave && duringLeave.Speed == 0, "unpaid leave state");
+        Check(day.At(Monday.AddHours(12.5)).State == WorkState.Lunch, "lunch status during partial leave");
+        Money(day.At(Monday.AddHours(15)).Earned, 300, "resumes after leave");
+        record.Leaves.Add(Period(16 * 60, 17 * 60, LeavePay.Fixed, 25));
+        record.Leaves.Insert(0, Period(9 * 60, 10 * 60, LeavePay.Paid));
+        var path = Path.Combine(folder, "attendance.db");
+        var book = new AttendanceBook(path);
+        book.Apply(new[] { Monday }, record);
+        book.Apply(new[] { Monday.AddDays(-2) }, new DayRecord { Kind = DayOverride.Work });
+        book.Apply(new[] { Monday.AddDays(1) }, new DayRecord { Kind = DayOverride.Rest });
+        Check(File.Exists(path + ".bak"), "previous attendance data backed up on save");
+        var reopened = new AttendanceBook(path);
+        Check(reopened.LoadError == null && reopened.Edit(Monday).Leaves.Count == 3, "three leave periods reopen");
+        Check(schedule.Plan(Monday, reopened.Read(Monday)).FullPay == 575m, "paid, unpaid and manual deductions combine");
+        Check(schedule.Plan(Monday.AddDays(-2), reopened.Read(Monday.AddDays(-2))).FullPay == 800m, "Saturday work override");
+        Check(schedule.Plan(Monday.AddDays(1), reopened.Read(Monday.AddDays(1))).FullPay == 0, "Tuesday rest override");
+        var rollup = new MonthPlan(schedule, reopened, Today.Date, Today.Date);
+        Check(rollup.Completed == 4575m && rollup.EstimatedDays == 4, "historical totals and estimate count");
+        var current = schedule.Plan(Today.Date, null).At(Today);
+        Check(rollup.ToDate(current) == 4875m && rollup.Projected == 18175m, "current and projected monthly pay are separate");
+        var certainPast = new MonthPlan(schedule, reopened, Monday.AddMonths(-1), Today.Date);
+        Check(!certainPast.HasToday && certainPast.ToDate(current) == certainPast.Projected, "closed month excludes today's live pay");
+        var future = new MonthPlan(schedule, reopened, Monday.AddMonths(1), Today.Date);
+        Check(!future.HasToday && future.ToDate(current) == 0 && future.Projected > 0, "future month has forecast but no accrued pay");
+
+        var full = new DayRecord();
+        full.Leaves.Add(Period(0, 1440, LeavePay.Paid));
+        var paid = schedule.Plan(Monday, full);
+        Check(paid.AllOnLeave && paid.FullPay == 800m, "fully paid leave");
+        Check(paid.At(Monday.AddHours(12.5)).State == WorkState.Leave && paid.At(Monday.AddHours(12.5)).Speed == 0, "fully paid leave still honors unpaid lunch");
+        full.Leaves[0].Pay = LeavePay.Unpaid;
+        var unpaid = schedule.Plan(Monday, full);
+        Check(unpaid.AllOnLeave && unpaid.FullPay == 0 && unpaid.PaidSeconds == 0, "full day unpaid leave");
+        Check(schedule.SplitShift() == 14 * 60, "half shift splits billable time");
+        settings.Overtime = true;
+        var overtime = new WorkSchedule(settings).Plan(Monday, null).At(Monday.AddHours(19));
+        Check(overtime.Earned > 800 && overtime.RegularEarned == 800, "overtime excluded from regular month totals");
+
+        var before = File.ReadAllText(path);
+        var overlapping = new DayRecord();
+        overlapping.Leaves.Add(Period(600, 700, LeavePay.Paid));
+        overlapping.Leaves.Add(Period(650, 730, LeavePay.Unpaid));
+        bool rejected = false;
+        try { reopened.Apply(new[] { Monday }, overlapping); }
+        catch (InvalidDataException) { rejected = true; }
+        Check(rejected && before == File.ReadAllText(path), "overlap rejected without changing file");
+        reopened.Apply(new[] { Monday, Monday.AddDays(1) }, new DayRecord());
+        var cleared = new AttendanceBook(path);
+        Check(!cleared.Has(Monday) && !cleared.Has(Monday.AddDays(1)) && cleared.Has(Monday.AddDays(-2)), "clear records without touching other dates");
+
+        var badPath = Path.Combine(folder, "corrupt.db");
+        File.WriteAllText(badPath, "bad table");
+        var bad = new AttendanceBook(badPath);
+        bool readOnly = false;
+        try { bad.Apply(new[] { Monday }, full); }
+        catch (IOException) { readOnly = true; }
+        Check(bad.LoadError != null && readOnly && File.ReadAllText(badPath) == "bad table", "corrupt file never overwritten");
+
+        var area = Rectangle.FromLTRB(-1900, -120, 0, 900);
+        var size = new System.Drawing.Size(330, 180);
+        var position = Placement.Position(area, size, Edge.Right, .95, 0, 0);
+        Check(position.X == -330 && position.Y == 720, "right dock clamps to negative-coordinate monitor work area");
+        Check(Placement.Position(area, size, Edge.Bottom, 0, 0, 0).Y == 720, "bottom dock leaves room for reserved area");
+        Check(Placement.Nearest(new Rectangle(-1840, -120, 300, 170), area, 18) == Edge.Top, "snap detects nearest edge only");
+        Check(Placement.Nearest(new Rectangle(-1710, 130, 300, 170), area, 18) == Edge.None, "drag away clears snap");
+        Check(AppSettings.Dir.EndsWith("NiuMaAttendancePreview", StringComparison.Ordinal) &&
+            !AppSettings.FilePath.Contains("NiuMaTuoMinQi"), "settings path isolated from original");
+        Check(settings.ShowDailyWish && settings.ShowMonthlyWish && settings.ShowProgress && settings.ShowMonthSummary &&
+            settings.ShowEarningRate && settings.ShowPayday && settings.ShowQuote, "all display modules default to on");
+        var wishes = WishItem.Parse("火车票＝300\n耳机=800\n笔记本=4800\n无效=NaN\n零元=0\n火车票=999");
+        Check(wishes.Count == 3 && wishes[0].Price == 300m, "legacy wish syntax and full-width equals remain valid");
+        var automatic = new RewardSnapshot(wishes, 300m, 2100m, "");
+        Check(automatic.Today.Item.Name == "火车票" && automatic.Today.Count == 1 &&
+            automatic.Month.Item.Name == "耳机" && automatic.Month.Count == 2 && automatic.NextMonth.Item.Name == "笔记本",
+            "daily unlock and monthly multiples use the best affordable wish and show a next goal");
+        var pinned = new RewardSnapshot(wishes, 300m, 2100m, "火车票");
+        Check(pinned.Month.Count == 7 && pinned.NextMonth.Item == null, "pinned repeatable wish shows seven units");
+        var longGoal = new RewardSnapshot(wishes, 70m, 2100m, "笔记本");
+        Check(longGoal.Today.Count == 0 && longGoal.Month.Item.Name == "笔记本" && longGoal.Month.Count == 0 && longGoal.Month.Percent == 43,
+            "large pinned goal stays visible before it is affordable");
+        Check(new RewardSnapshot(wishes, 299.99m, 2399.99m, "耳机").Month.Count == 2 &&
+            new RewardSnapshot(wishes, 299.99m, 2400m, "耳机").Month.Count == 3, "quantity increases only at a full unit");
+        var removedWish = new RewardSnapshot(wishes, 0m, 2100m, "removed");
+        Check(removedWish.Month.Item.Name == "耳机" && removedWish.Today.Item.Name == "火车票", "removed pinned wish falls back to auto");
+    }
+
+    static void Pump()
+    {
+        var frame = new DispatcherFrame();
+        Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() => frame.Continue = false), DispatcherPriority.ApplicationIdle);
+        Dispatcher.PushFrame(frame);
+    }
+
+    static Button FindButton(DependencyObject node, string name)
+    {
+        var match = node as Button;
+        if (match != null && match.Name == name) return match;
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++)
+        {
+            var found = FindButton(VisualTreeHelper.GetChild(node, i), name);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    static void Click(Button button)
+    {
+        if (button == null || !button.IsEnabled) throw new InvalidOperationException("Expected an enabled button.");
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, button));
+    }
+
+    static Button DateButton(AttendanceWindow window, DateTime date)
+    {
+        foreach (UIElement child in Field<System.Windows.Controls.Primitives.UniformGrid>(window, "_days").Children)
+        {
+            var button = child as Button;
+            if (button != null && button.Tag is DateTime && (DateTime)button.Tag == date.Date) return button;
+        }
+        return null;
+    }
+
+    static void Capture(Window window, string path)
+    {
+        window.UpdateLayout();
+        var content = (FrameworkElement)window.Content;
+        int width = Math.Max(1, (int)Math.Ceiling(content.ActualWidth));
+        int height = Math.Max(1, (int)Math.Ceiling(content.ActualHeight));
+        var output = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        output.Render(content);
+        var png = new PngBitmapEncoder();
+        png.Frames.Add(BitmapFrame.Create(output));
+        using (var stream = File.Create(path)) png.Save(stream);
+    }
+
+    static void UiSmoke(string folder)
+    {
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        var models = new AttendanceBook(null);
+        var fixture = Fixture();
+        fixture.Wishlist = "火车票=300\n耳机=800\n笔记本=4800";
+        fixture.MonthlyWish = "火车票";
+        var main = new MainWindow(fixture, models, s => true);
+        main.Show();
+        Pump();
+        Check(main.IsVisible && main.ActualWidth > 150 && !Field<bool>(main, "_gripped"), "WPF widget starts in a visible panel");
+        Check(Field<Border>(main, "_miniFrame") == null, "unused mini view not allocated");
+        Invoke(main, "RenderRewards", 300d, 2100m);
+        Check(Field<FrameworkElement>(main, "_rewardCard").IsVisible && Field<TextBlock>(main, "_dayWish").Text.Contains("今天赚到了") &&
+            Field<TextBlock>(main, "_monthWish").Text.Contains("火车票") &&
+            Field<TextBlock>(main, "_monthWishValue").Text == "×7", "default full panel shows daily feedback and monthly count");
+        Capture(main, Path.Combine(folder, "widget.png"));
+        var partialDisplay = fixture.Clone();
+        partialDisplay.ShowDailyWish = false;
+        partialDisplay.ShowMonthSummary = false;
+        partialDisplay.ShowQuote = false;
+        partialDisplay.ShowEarningRate = false;
+        main.ApplySettings(partialDisplay, false);
+        Check(Field<TextBlock>(main, "_dayWish").Visibility == Visibility.Collapsed && Field<TextBlock>(main, "_monthWish").IsVisible &&
+            Field<Button>(main, "_monthLink").Visibility == Visibility.Collapsed && Field<Button>(main, "_quoteButton").Visibility == Visibility.Collapsed &&
+            Field<TextBlock>(main, "_detailText").Text.Contains("发薪日") && !Field<TextBlock>(main, "_detailText").Text.Contains("赚钱速度"),
+            "display toggles work independently");
+        main.ApplySettings(fixture, false);
+        var calendar = new AttendanceWindow(main, Monday) { ShowActivated = false, ShowInTaskbar = false };
+        calendar.Show();
+        Pump();
+        Check(Field<System.Windows.Controls.Primitives.UniformGrid>(calendar, "_days").Children.Count == 42, "month grid renders 42 cells");
+        Field<ComboBox>(calendar, "_preset").SelectedIndex = 3;
+        Field<TextBox>(calendar, "_start").Text = "11:00";
+        Field<TextBox>(calendar, "_end").Text = "14:00";
+        Invoke(calendar, "Save");
+        Check(models.Has(Monday) && models.Edit(Monday).Leaves[0].End == 14 * 60, "calendar saves entered hours for a selected date");
+        Invoke(calendar, "Navigate", Monday.AddDays(5));
+        Field<ComboBox>(calendar, "_kind").SelectedIndex = 1;
+        Invoke(calendar, "Save");
+        Check(models.Edit(Monday.AddDays(5)).Kind == DayOverride.Work && models.Has(Monday), "calendar Saturday work keeps earlier leave");
+        Invoke(calendar, "Navigate", Monday);
+        Pump();
+        Capture(calendar, Path.Combine(folder, "calendar.png"));
+
+        Click(FindButton(calendar, "ToggleBatchDates"));
+        Click(DateButton(calendar, Monday));
+        Click(DateButton(calendar, Monday.AddDays(2)));
+        Click(DateButton(calendar, Monday.AddDays(4)));
+        Click(DateButton(calendar, Monday.AddDays(4)));
+        Invoke(calendar, "MoveMonth", 1);
+        var nextMonth = new DateTime(2027, 1, 4);
+        Click(DateButton(calendar, nextMonth));
+        Check(Field<TextBlock>(calendar, "_batchPreview").Text == "已选 3 天 · 将应用 2 天 · 跳过 1 天",
+            "distinct date clicks toggle and keep the selection across months");
+        Pump();
+        Capture(calendar, Path.Combine(folder, "calendar-multiselect.png"));
+        Click(FindButton(calendar, "ApplySelectedDates"));
+        Check(models.Edit(Monday.AddDays(2)).Kind == DayOverride.Rest && models.Edit(nextMonth).Kind == DayOverride.Rest,
+            "batch applies rest only to the selected available dates");
+        Check(models.Edit(Monday).Leaves.Count == 1 && !models.Has(Monday.AddDays(3)) && !models.Has(Monday.AddDays(4)),
+            "batch keeps existing leave and never edits the dates between selections");
+        Click(DateButton(calendar, nextMonth));
+        Check(!FindButton(calendar, "ApplySelectedDates").IsEnabled, "batch cannot apply when every selection already has a record");
+        Click(DateButton(calendar, nextMonth));
+        Click(DateButton(calendar, nextMonth.AddDays(1)));
+        Click(DateButton(calendar, nextMonth.AddDays(5)));
+        Field<ComboBox>(calendar, "_batchKind").SelectedIndex = 1;
+        Click(FindButton(calendar, "ApplySelectedDates"));
+        Check(models.Edit(nextMonth.AddDays(1)).Kind == DayOverride.Work && models.Edit(nextMonth.AddDays(5)).Kind == DayOverride.Work,
+            "batch also supports make-up work days");
+        Click(FindButton(calendar, "ToggleBatchDates"));
+        Invoke(calendar, "Navigate", Monday.AddDays(-1));
+        Field<DatePicker>(calendar, "_until").SelectedDate = Monday;
+        Invoke(calendar, "Save");
+        Check(models.Edit(Monday).Leaves.Count == 1 && Field<TextBlock>(calendar, "_error").Text.Contains("没有可批量应用"),
+            "empty continuous range cannot clear existing records");
+        Invoke(calendar, "Pick", Monday);
+
+        Invoke(main, "ToggleMask");
+        Check(Field<FrameworkElement>(main, "_rewardCard").Visibility == Visibility.Collapsed &&
+            Field<TextBlock>(main, "_monthWish").Text == "" && Field<TextBlock>(main, "_monthWish").ToolTip == null &&
+            Field<TextBlock>(main, "_monthWishValue").Text == "" && Field<TextBlock>(main, "_monthWishValue").ToolTip == null,
+            "privacy clears reward values and tooltips from the full panel");
+        calendar.RefreshPrivacy();
+        Check(Field<TextBlock>(calendar, "_summary").Text.Contains("****") &&
+            !((string)Invoke(main, "Report")).Contains(fixture.Currency), "privacy masks month and copied report");
+        var settings = new SettingsWindow(main.Current.Clone(), main) { ShowActivated = false, ShowInTaskbar = false };
+        settings.Show();
+        Pump();
+        Check(Field<TextBox>(settings, "_amount").Visibility == Visibility.Hidden, "salary setting hidden in privacy mode");
+        Check((string)Field<ComboBox>(settings, "_monthlyWish").SelectedItem == "火车票",
+            "settings uses the existing wish list for pinned monthly goals");
+        Field<TextBox>(settings, "_name").Text = "unsaved test name";
+        var cancel = FindButton(settings, "CancelSettings");
+        Check(cancel != null, "modeless settings has a visible cancel control");
+        bool cancelled = false;
+        settings.Closed += (s, e) => cancelled = true;
+        cancel.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, cancel));
+        Check(cancelled && main.Current.AppName == fixture.AppName, "cancel click closes modeless settings and discards draft");
+        settings = new SettingsWindow(main.Current.Clone(), main) { ShowActivated = false, ShowInTaskbar = false };
+        settings.Show();
+        Pump();
+        bool escaped = false;
+        settings.Closed += (s, e) => escaped = true;
+        var key = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(settings), Environment.TickCount, Key.Escape)
+        { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+        settings.RaiseEvent(key);
+        Check(escaped && key.Handled, "escape closes modeless settings");
+        calendar.Close();
+        Invoke(main, "ToggleMini");
+        Pump();
+        Check(Field<Border>(main, "_miniFrame").IsVisible && !Field<Border>(main, "_fullFrame").IsVisible, "mini mode replaces rather than overlays full UI");
+        Check(Field<FrameworkElement>(main, "_miniRewards").Visibility == Visibility.Collapsed, "privacy also hides rewards in mini");
+        Invoke(main, "ToggleMask");
+        Invoke(main, "RenderRewards", 300d, 2100m);
+        Check(Field<TextBlock>(main, "_miniDayWish").Text.Contains("火车票") &&
+            Field<TextBlock>(main, "_miniMonthWish").Text.Contains("×7"), "mini displays both compact wish lines");
+        Capture(main, Path.Combine(folder, "widget-mini.png"));
+        Invoke(main, "ToggleMask");
+
+        var edgeSettings = main.Current.Clone();
+        edgeSettings.DisplayDevice = System.Windows.Forms.Screen.PrimaryScreen.DeviceName;
+        edgeSettings.EdgeMode = 2;
+        edgeSettings.DockEdge = (int)Edge.Right;
+        edgeSettings.ClickThrough = true;
+        main.ApplySettings(edgeSettings, false);
+        Pump();
+        var handle = new WindowInteropHelper(main).Handle;
+        Check(Field<bool>(main, "_gripped") && (Native.GetWindowLong(handle, Native.GWL_EXSTYLE) & Native.WS_EX_TRANSPARENT) == 0,
+            "edge handle is clickable even when content is configured click-through");
+        var gripBounds = Placement.Bounds(main);
+        Check(gripBounds.Right == System.Windows.Forms.Screen.PrimaryScreen.WorkingArea.Right && gripBounds.Width < 70,
+            "native edge handle stays inside work area");
+        Invoke(main, "OpenGrip");
+        Pump();
+        Check(!Field<bool>(main, "_gripped") && Placement.Bounds(main).Width > gripBounds.Width &&
+            (Native.GetWindowLong(handle, Native.GWL_EXSTYLE) & Native.WS_EX_TRANSPARENT) != 0,
+            "opening handle expands content and restores click-through");
+        Invoke(main, "HideToTray");
+        Check(!Field<bool>(main, "_renderSubscribed") && !Field<DispatcherTimer>(main, "_tick").IsEnabled,
+            "hidden without reminders disables animation and UI timer");
+        Invoke(main, "ShowFromTray");
+        Pump();
+        Check(main.IsVisible, "restore from tray");
+        var removedMonitor = main.Current.Clone();
+        removedMonitor.DisplayDevice = "test disconnected screen";
+        main.ApplySettings(removedMonitor, false);
+        Pump();
+        Check(!Field<bool>(main, "_gripped") && main.Current.DockEdge == 0 &&
+            System.Windows.Forms.Screen.PrimaryScreen.WorkingArea.Contains(Placement.Bounds(main)),
+            "disconnected monitor returns expanded widget to the main work area");
+        var reminders = main.Current.Clone();
+        reminders.OffWorkNotify = true;
+        main.ApplySettings(reminders, false);
+        Invoke(main, "HideToTray");
+        Check(Field<DispatcherTimer>(main, "_tick").IsEnabled && !Field<bool>(main, "_renderSubscribed"),
+            "hidden with reminders keeps only a lightweight timer");
+        main.ExitApp();
+    }
+
+    [STAThread]
+    static int Main(string[] args)
+    {
+        try
+        {
+            string root = args.Length > 0 ? args[0] : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "test-runs");
+            string folder = Path.Combine(root, Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            Console.WriteLine("Fixtures: " + folder);
+            Core(folder);
+            if (args.Length > 1 && args[1] == "ui") UiSmoke(folder);
+            Console.WriteLine("Checks passed: " + _checks);
+            return 0;
+        }
+        catch (Exception e) { Console.Error.WriteLine(e); return 1; }
+    }
+}

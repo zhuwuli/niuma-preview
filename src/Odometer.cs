@@ -98,7 +98,8 @@ namespace NiuMa
             if (value < 0) value = 0;
             decimals = Math.Max(0, Math.Min(6, decimals));
             long ip = (long)Math.Floor(value);
-            int intDigits = Math.Max(1, ip.ToString().Length);
+            int intDigits = 1;
+            for (long digits = ip; digits >= 10; digits /= 10) intDigits++;
             if (intDigits != _intDigits || decimals != _decimals) Rebuild(intDigits, decimals);
 
             if (!_rolling)

@@ -1,0 +1,91 @@
+using System;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
+using Forms = System.Windows.Forms;
+
+namespace NiuMa
+{
+    internal enum Edge { None, Left, Right, Top, Bottom }
+
+    internal static class Placement
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        struct WinRect { public int Left, Top, Right, Bottom; }
+
+        [DllImport("user32.dll")]
+        static extern bool GetWindowRect(IntPtr h, out WinRect rect);
+
+        [DllImport("user32.dll")]
+        static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, uint flags);
+
+        public static IntPtr Handle(Window window) { return new WindowInteropHelper(window).Handle; }
+
+        public static Rectangle Bounds(Window window)
+        {
+            WinRect r;
+            return GetWindowRect(Handle(window), out r) ? Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom) : Rectangle.Empty;
+        }
+
+        public static System.Drawing.Size Size(Window window)
+        {
+            var dpi = VisualTreeHelper.GetDpi(window);
+            return new System.Drawing.Size(Math.Max(1, (int)Math.Round(window.ActualWidth * dpi.DpiScaleX)),
+                Math.Max(1, (int)Math.Round(window.ActualHeight * dpi.DpiScaleY)));
+        }
+
+        public static Forms.Screen Monitor(string name)
+        {
+            foreach (var screen in Forms.Screen.AllScreens)
+                if (screen.DeviceName == name) return screen;
+            return null;
+        }
+
+        public static void Move(Window window, System.Drawing.Point point)
+        {
+            if (Handle(window) == IntPtr.Zero || Bounds(window).Location == point) return;
+            const uint noSize = 0x0001, noZOrder = 0x0004, noActivate = 0x0010;
+            SetWindowPos(Handle(window), IntPtr.Zero, point.X, point.Y, 0, 0, noSize | noZOrder | noActivate);
+        }
+
+        public static double Unit(double value) { return double.IsNaN(value) ? 0.5 : Math.Max(0, Math.Min(1, value)); }
+
+        public static double Fraction(int offset, int range)
+        {
+            return range > 0 ? Unit((double)offset / range) : 0.5;
+        }
+
+        public static bool Vertical(Edge edge) { return edge == Edge.Left || edge == Edge.Right; }
+
+        public static Edge Nearest(Rectangle window, Rectangle area, double maxDistance)
+        {
+            double[] distances = { Math.Abs(window.Left - area.Left), Math.Abs(window.Right - area.Right),
+                Math.Abs(window.Top - area.Top), Math.Abs(window.Bottom - area.Bottom) };
+            Edge edge = Edge.None;
+            for (int i = 0; i < distances.Length; i++)
+                if (distances[i] <= maxDistance) { edge = (Edge)(i + 1); maxDistance = distances[i] - 0.01; }
+            return edge;
+        }
+
+        public static System.Drawing.Point Position(Rectangle area, System.Drawing.Size window, Edge edge,
+            double anchor, double normalX, double normalY)
+        {
+            int w = Math.Max(0, area.Width - window.Width);
+            int h = Math.Max(0, area.Height - window.Height);
+            int x = (int)Math.Round(w * Unit(normalX)), y = (int)Math.Round(h * Unit(normalY));
+            if (Vertical(edge))
+            {
+                x = edge == Edge.Right ? w : 0;
+                y = Math.Max(0, Math.Min(h, (int)Math.Round(area.Height * Unit(anchor) - window.Height / 2.0)));
+            }
+            else if (edge != Edge.None)
+            {
+                x = Math.Max(0, Math.Min(w, (int)Math.Round(area.Width * Unit(anchor) - window.Width / 2.0)));
+                y = edge == Edge.Bottom ? h : 0;
+            }
+            return new System.Drawing.Point(area.Left + x, area.Top + y);
+        }
+    }
+}
