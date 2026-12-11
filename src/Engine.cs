@@ -213,6 +213,17 @@ namespace NiuMa
 
     public static class Engine
     {
+        internal static string EarningRateText(Snapshot state, string currency)
+        {
+            double rate = state.Speed;
+            string text = "赚钱速度  " + currency + rate.ToString("0.#####") + "/秒  ·  " +
+                currency + (rate * 60).ToString("0.##") + "/分钟  ·  " +
+                currency + (rate * 3600).ToString("0.##") + "/小时";
+            if (rate == 0 && state.HourlyPay > 0)
+                text += "\n计薪暂停 · 基准时薪 " + currency + state.HourlyPay.ToString("0.##") + "/小时";
+            return text;
+        }
+
         public static double PaidSecondsPerDay(AppSettings settings) { return new WorkSchedule(settings).PaidBetween(0, 86400); }
 
         public static int DaysToPayDay(AppSettings s, DateTime now)

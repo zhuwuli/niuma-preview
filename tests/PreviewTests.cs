@@ -91,6 +91,11 @@ internal static class PreviewTests
         settings.Overtime = true;
         var overtime = new WorkSchedule(settings).Plan(Monday, null).At(Monday.AddHours(19));
         Check(overtime.Earned > 800 && overtime.RegularEarned == 800, "overtime excluded from regular month totals");
+        string rateText = Engine.EarningRateText(overtime, "¥");
+        Check(rateText.Contains("/秒") && rateText.Contains("¥2.5/分钟") && rateText.Contains("¥150/小时"),
+            "earnings rate shows seconds, minutes and overtime hourly rate");
+        var paused = schedule.Plan(Monday, null).At(Monday.AddHours(12.5));
+        Check(Engine.EarningRateText(paused, "¥").Contains("基准时薪 ¥100/小时"), "paused earnings still show the base hourly rate");
 
         var before = File.ReadAllText(path);
         var overlapping = new DayRecord();
@@ -122,7 +127,21 @@ internal static class PreviewTests
         Check(AppSettings.Dir.EndsWith("NiuMaAttendancePreview", StringComparison.Ordinal) &&
             !AppSettings.FilePath.Contains("NiuMaTuoMinQi"), "settings path isolated from original");
         Check(settings.ShowDailyWish && settings.ShowMonthlyWish && settings.ShowProgress && settings.ShowMonthSummary &&
-            settings.ShowEarningRate && settings.ShowPayday && settings.ShowQuote, "all display modules default to on");
+            !settings.ShowEarningRate && !settings.ShowPayday && !settings.ShowQuote, "new settings show essentials without optional details");
+        string legacySettings = Path.Combine(folder, "fixture-settings.ini");
+        File.WriteAllLines(legacySettings, new[] { "ShowEarningRate=True", "ShowPayday=True", "ShowQuote=False", "ShowMonthSummary=False",
+            "AppName=自定义搬砖 · 试用版", "BgOpacity=NaN", "WindowOpacity=Infinity" });
+        var loaded = AppSettings.LoadFrom(legacySettings);
+        Check(loaded.ShowEarningRate && loaded.ShowPayday && !loaded.ShowQuote && !loaded.ShowMonthSummary,
+            "saved display choices take precedence over new defaults");
+        Check(loaded.AppName == "自定义搬砖 · 试用版" && loaded.DisplayName == "自定义搬砖" &&
+            new AppSettings().DisplayName == "努力搬砖", "production branding keeps custom names without rewriting old settings");
+        Check(loaded.BgOpacity == new AppSettings().BgOpacity && loaded.WindowOpacity == new AppSettings().WindowOpacity,
+            "corrupt non-finite settings fall back to safe defaults");
+        Check(SettingsWindow.StartupNeedsUpdate("\"C:\\apps\\old.exe\"", "C:\\apps\\new.exe", true) &&
+            !SettingsWindow.StartupNeedsUpdate("\"C:\\Apps\\APP.exe\"", "c:\\apps\\app.exe", true) &&
+            SettingsWindow.StartupNeedsUpdate("\"C:\\apps\\old.exe\"", "C:\\apps\\new.exe", false) &&
+            !SettingsWindow.StartupNeedsUpdate(null, "C:\\apps\\new.exe", false), "startup follows the new exe only when saving a corresponding user choice");
         var wishes = WishItem.Parse("火车票＝300\n耳机=800\n笔记本=4800\n无效=NaN\n零元=0\n火车票=999");
         Check(wishes.Count == 3 && wishes[0].Price == 300m, "legacy wish syntax and full-width equals remain valid");
         var automatic = new RewardSnapshot(wishes, 300m, 2100m, "");
@@ -193,12 +212,22 @@ internal static class PreviewTests
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         var models = new AttendanceBook(null);
         var fixture = Fixture();
+        fixture.AppName = "努力搬砖 · 试用版";
+        fixture.ShowEarningRate = fixture.ShowPayday = fixture.ShowQuote = true;
         fixture.Wishlist = "火车票=300\n耳机=800\n笔记本=4800";
         fixture.MonthlyWish = "火车票";
-        var main = new MainWindow(fixture, models, s => true);
+        bool settingsWritable = true;
+        var main = new MainWindow(fixture, models, s => settingsWritable);
         main.Show();
         Pump();
         Check(main.IsVisible && main.ActualWidth > 150 && !Field<bool>(main, "_gripped"), "WPF widget starts in a visible panel");
+        Check(main.Title == "努力搬砖", "the production window title has no preview suffix");
+        var root = (UIElement)main.Content;
+        var statusLabel = Field<TextBlock>(main, "_status");
+        var origin = new System.Windows.Point(0, 0);
+        Check(statusLabel.FontSize >= 22 && statusLabel.TranslatePoint(origin, root).Y <
+            Field<Odometer>(main, "_fullNumber").TranslatePoint(origin, root).Y && Field<TextBlock>(main, "_countdown").IsVisible,
+            "large status and countdown sit above the amount");
         Check(Field<Border>(main, "_miniFrame") == null, "unused mini view not allocated");
         Invoke(main, "RenderRewards", 300d, 2100m);
         Check(Field<FrameworkElement>(main, "_rewardCard").IsVisible && Field<TextBlock>(main, "_dayWish").Text.Contains("今天赚到了") &&
@@ -212,9 +241,10 @@ internal static class PreviewTests
         partialDisplay.ShowEarningRate = false;
         main.ApplySettings(partialDisplay, false);
         Check(Field<TextBlock>(main, "_dayWish").Visibility == Visibility.Collapsed && Field<TextBlock>(main, "_monthWish").IsVisible &&
-            Field<Button>(main, "_monthLink").Visibility == Visibility.Collapsed && Field<Button>(main, "_quoteButton").Visibility == Visibility.Collapsed &&
-            Field<TextBlock>(main, "_detailText").Text.Contains("发薪日") && !Field<TextBlock>(main, "_detailText").Text.Contains("赚钱速度"),
-            "display toggles work independently");
+            Field<Button>(main, "_monthLink").IsVisible && Field<TextBlock>(main, "_monthText").Visibility == Visibility.Collapsed &&
+            Field<Button>(main, "_quoteButton").Visibility == Visibility.Collapsed &&
+            Field<TextBlock>(main, "_detailText").Text.Contains("发薪日") && Field<TextBlock>(main, "_speedText").Visibility == Visibility.Collapsed,
+            "display toggles work independently and cannot hide the calendar entry");
         main.ApplySettings(fixture, false);
         var calendar = new AttendanceWindow(main, Monday) { ShowActivated = false, ShowInTaskbar = false };
         calendar.Show();
@@ -231,7 +261,25 @@ internal static class PreviewTests
         Check(models.Edit(Monday.AddDays(5)).Kind == DayOverride.Work && models.Has(Monday), "calendar Saturday work keeps earlier leave");
         Invoke(calendar, "Navigate", Monday);
         Pump();
+        var hoursText = Field<TextBlock>(calendar, "_hoursBody");
+        var hoursTitle = Field<TextBlock>(calendar, "_hoursTitle");
+        Invoke(calendar, "RefreshHours", Monday.AddHours(15));
+        Check(hoursTitle.Text.Contains("已计薪 3 小时") && hoursText.Text.Contains("午休 12:00 至 13:00") &&
+            hoursText.Text.Contains("不计薪请假 2 小时") && hoursText.Text.Contains("常规应计薪 6 小时"),
+            "calendar explains lunch, actual paid time and the planned payable time");
+        Invoke(calendar, "RefreshHours", Monday.AddDays(-1));
+        Check(hoursTitle.Text.Contains("预计计薪 6 小时"), "future day shows projected hours rather than earned hours");
+        Invoke(calendar, "RefreshHours", Monday.AddDays(1));
+        Check(hoursText.Text.Contains("不是实际打卡"), "past day labels hours as a schedule estimate");
+        var hoursPanel = (Expander)LogicalTreeHelper.GetParent(hoursText);
+        hoursPanel.IsExpanded = true;
+        Pump();
+        var saveButton = Field<Button>(calendar, "_save");
+        var calendarRoot = (UIElement)calendar.Content;
+        Check(saveButton.IsVisible && saveButton.TranslatePoint(origin, calendarRoot).Y + saveButton.ActualHeight <= calendarRoot.RenderSize.Height,
+            "calendar save button stays in view when work hours are expanded");
         Capture(calendar, Path.Combine(folder, "calendar.png"));
+        hoursPanel.IsExpanded = false;
 
         Click(FindButton(calendar, "ToggleBatchDates"));
         Click(DateButton(calendar, Monday));
@@ -266,8 +314,38 @@ internal static class PreviewTests
         Check(models.Edit(Monday).Leaves.Count == 1 && Field<TextBlock>(calendar, "_error").Text.Contains("没有可批量应用"),
             "empty continuous range cannot clear existing records");
         Invoke(calendar, "Pick", Monday);
+        var picker = Field<DatePicker>(calendar, "_until");
+        picker.SelectedDate = Monday.AddDays(1);
+        picker.Text = "invalid";
+        Check(Field<bool>(calendar, "_untilRejected"), "date picker remembers rejected manual input");
+        var beforeRange = models.Revision;
+        Invoke(calendar, "Save");
+        Check(models.Revision == beforeRange && Field<TextBlock>(calendar, "_error").Text.Contains("结束日期无效"),
+            "invalid range cannot silently save the previous date");
+        Invoke(calendar, "ClearRangeEnd");
+        Check(!picker.SelectedDate.HasValue && !Field<bool>(calendar, "_untilRejected"), "clearing the endpoint restores single-day editing");
+
+        var cleanDay = Monday.AddDays(3);
+        Invoke(calendar, "Pick", cleanDay);
+        models.Apply(new[] { cleanDay }, new DayRecord { Kind = DayOverride.Rest });
+        calendar.RefreshDisplay();
+        Check(Field<ComboBox>(calendar, "_kind").SelectedIndex == (int)DayOverride.Rest,
+            "calendar reloads a clean date changed by another command");
+        var editedDay = Monday.AddDays(4);
+        Invoke(calendar, "Pick", editedDay);
+        Field<ComboBox>(calendar, "_kind").SelectedIndex = (int)DayOverride.Work;
+        models.Apply(new[] { editedDay }, new DayRecord { Kind = DayOverride.Rest });
+        calendar.RefreshDisplay();
+        Check(!saveButton.IsEnabled && Field<Button>(calendar, "_reloadDay").IsVisible,
+            "calendar flags a stale draft and offers to reload");
+        Invoke(calendar, "Save");
+        Check(models.Edit(editedDay).Kind == DayOverride.Rest, "a stale draft cannot overwrite an externally updated date");
+        Invoke(calendar, "Pick", Monday);
 
         Invoke(main, "ToggleMask");
+        Check(Field<TextBlock>(main, "_speedText").Visibility == Visibility.Collapsed &&
+            Field<TextBlock>(main, "_speedText").Text == "" && Field<TextBlock>(main, "_speedText").ToolTip == null,
+            "privacy hides all earning rate units");
         Check(Field<FrameworkElement>(main, "_rewardCard").Visibility == Visibility.Collapsed &&
             Field<TextBlock>(main, "_monthWish").Text == "" && Field<TextBlock>(main, "_monthWish").ToolTip == null &&
             Field<TextBlock>(main, "_monthWishValue").Text == "" && Field<TextBlock>(main, "_monthWishValue").ToolTip == null,
@@ -291,6 +369,13 @@ internal static class PreviewTests
         settings = new SettingsWindow(main.Current.Clone(), main) { ShowActivated = false, ShowInTaskbar = false };
         settings.Show();
         Pump();
+        Check(settings.Title == "设置 - 努力搬砖", "production settings title uses the cleaned display name");
+        Field<TextBox>(settings, "_name").Text = "should not be applied";
+        settingsWritable = false;
+        Invoke(settings, "Save");
+        Check(settings.IsVisible && main.Current.AppName == fixture.AppName &&
+            Field<TextBlock>(settings, "_error").Text.Contains("设置未保存"), "failed settings save leaves the editor open and preserves live settings");
+        settingsWritable = true;
         bool escaped = false;
         settings.Closed += (s, e) => escaped = true;
         var key = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(settings), Environment.TickCount, Key.Escape)

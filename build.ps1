@@ -6,7 +6,7 @@ $root = $PSScriptRoot
 $fw = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319"
 if (-not (Test-Path "$fw\csc.exe")) { $fw = "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319" }
 $wpf = "$fw\WPF"
-$name = if ($Tests) { 'PreviewTests.exe' } else { 'NiuMaPreview.exe' }
+$name = if ($Tests) { 'PreviewTests.exe' } else { 'NiuMa.exe' }
 $out = if ($OutputPath) { [IO.Path]::GetFullPath($OutputPath) } else { Join-Path $root $name }
 
 $refs = @(

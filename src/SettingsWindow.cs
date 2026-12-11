@@ -21,7 +21,8 @@ namespace NiuMa
         CheckBox[] _days = new CheckBox[7];
         Slider _bgOp, _panelOp, _winOp, _scale;
         TextBlock _error, _preview;
-        bool _ready, _autoStartWasOn;
+        bool _ready;
+        string _registeredStartup;
 
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string RunName = AppSettings.PreviewId;
@@ -29,7 +30,7 @@ namespace NiuMa
         public SettingsWindow(AppSettings s, MainWindow main)
         {
             _s = s; _main = main;
-            Title = "设置 - " + s.AppName;
+            Title = "设置 - " + s.DisplayName;
             Icon = Ui.AppIconImage();
             Width = 520;
             Height = Math.Min(760, SystemParameters.WorkArea.Height * 0.9);
@@ -139,7 +140,7 @@ namespace NiuMa
             _grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             Section("基本");
-            _name = Box(_s.AppName);
+            _name = Box(_s.DisplayName);
             Row("软件名称", _name, "显示在窗口标题、托盘和战报里");
 
             Section("薪资");
@@ -199,7 +200,7 @@ namespace NiuMa
                 option.Margin = new Thickness(0, 3, 13, 3);
                 modules.Children.Add(option);
             }
-            Row("显示项目", modules, "完整模式按勾选项展示；迷你模式显示金额、状态和勾选的心愿反馈。");
+            Row("显示项目", modules, "完整模式按勾选项展示，出勤月历入口始终保留。迷你模式显示金额、状态和勾选的心愿反馈。");
 
             Section("显示");
             _decimals = new ComboBox { Width = 70 };
@@ -242,16 +243,17 @@ namespace NiuMa
             var bgRow = new DockPanel();
             DockPanel.SetDock(reset, Dock.Right); DockPanel.SetDock(pick, Dock.Right);
             bgRow.Children.Add(reset); bgRow.Children.Add(pick); bgRow.Children.Add(_bgPath);
-            Row("背景图片", bgRow, "留空使用试用版内置背景");
+            Row("背景图片", bgRow, "留空使用内置背景");
 
             Section("其他");
             _topmost = Check("窗口始终置顶", _s.Topmost);
             _notify = Check("上下班时托盘提醒", _s.OffWorkNotify);
-            _autoStartWasOn = IsAutoStart();
-            _autostart = Check("开机启动试用版", _autoStartWasOn);
+            _registeredStartup = ReadAutoStart();
+            _autostart = Check("开机启动", _registeredStartup != null);
             var others = new WrapPanel();
             others.Children.Add(_topmost); others.Children.Add(_notify); others.Children.Add(_autostart);
-            Row("选项", others);
+            Row("选项", others, _registeredStartup != null && StartupNeedsUpdate(_registeredStartup, ExePath, true)
+                ? "开机启动目前指向之前的 exe。保留勾选并保存后，将改为启动当前版本。" : null);
             _wish = Box(_s.Wishlist);
             _wish.AcceptsReturn = true; _wish.Height = 110; _wish.TextWrapping = TextWrapping.NoWrap;
             _wish.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
@@ -332,7 +334,7 @@ namespace NiuMa
             t.MonthDays = v;
             t.Currency = _currency.Text.Trim();
             if (!AppSettings.TryParseTime(_start.Text, out ts) || !AppSettings.TryParseTime(_end.Text, out te)) return "上下班时间格式应为 HH:mm";
-            if (te <= ts) return "试用版尚不支持跨午夜班次；下班时间须晚于上班时间";
+            if (te <= ts) return "下班时间须晚于上班时间（暂不支持跨午夜班次）";
             t.StartTime = ts.ToString(@"hh\:mm"); t.EndTime = te.ToString(@"hh\:mm");
             t.LunchEnabled = _lunch.IsChecked == true;
             TimeSpan ls, le;
@@ -412,8 +414,12 @@ namespace NiuMa
             _s.DockEdge = keep.DockEdge; _s.DisplayDevice = keep.DisplayDevice; _s.EdgeAnchor = keep.EdgeAnchor;
             _s.NormalX = keep.NormalX; _s.NormalY = keep.NormalY;
             bool run = _autostart.IsChecked == true;
-            if (run != _autoStartWasOn && !SetAutoStart(run)) { _error.Text = "无法保存试用版开机启动设置"; return; }
-            _main.ApplySettings(_s.Clone(), true);
+            if (!_main.ApplySettings(_s.Clone(), true)) { _error.Text = "设置未保存，请检查数据目录是否可写。"; return; }
+            if (StartupNeedsUpdate(_registeredStartup, ExePath, run) && !SetAutoStart(run))
+            {
+                _error.Text = "其他设置已保存，但无法更新开机启动。";
+                return;
+            }
             Close();
         }
 
@@ -443,17 +449,22 @@ namespace NiuMa
 
         static string ExePath { get { return System.Reflection.Assembly.GetExecutingAssembly().Location; } }
 
-        static bool IsAutoStart()
+        internal static bool StartupNeedsUpdate(string registered, string executable, bool on)
+        {
+            return on ? registered == null || !registered.Trim('"').Equals(executable, StringComparison.OrdinalIgnoreCase) : registered != null;
+        }
+
+        static string ReadAutoStart()
         {
             try
             {
                 using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
                 {
-                    var v = k == null ? null : k.GetValue(RunName) as string;
-                    return v != null && v.Trim('"').Equals(ExePath, StringComparison.OrdinalIgnoreCase);
+                    var value = k == null ? null : k.GetValue(RunName) as string;
+                    return string.IsNullOrWhiteSpace(value) ? null : value;
                 }
             }
-            catch { return false; }
+            catch { return null; }
         }
 
         static bool SetAutoStart(bool on)

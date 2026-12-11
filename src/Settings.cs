@@ -9,7 +9,8 @@ namespace NiuMa
 {
     public class AppSettings
     {
-        public const string DefaultAppName = "努力搬砖 · 试用版";
+        public const string DefaultAppName = "努力搬砖";
+        // The installed data and instance identities must remain compatible with previous versions.
         public const string PreviewId = "NiuMaAttendancePreview";
         public string AppName = DefaultAppName;
         public int SalaryMode = 0;          // 0 日薪, 1 月薪
@@ -47,9 +48,9 @@ namespace NiuMa
         public bool ShowMonthlyWish = true;
         public bool ShowProgress = true;
         public bool ShowMonthSummary = true;
-        public bool ShowEarningRate = true;
-        public bool ShowPayday = true;
-        public bool ShowQuote = true;
+        public bool ShowEarningRate;
+        public bool ShowPayday;
+        public bool ShowQuote;
         public string MonthlyWish = "";
         public string Wishlist = "一瓶可乐=3\n一个煎饼果子=8\n一杯奶茶=15\n一份猪脚饭=22\n一杯咖啡=30\n一张电影票=45\n一件T恤=79\n一顿火锅=120\n一双球鞋=399";
         public string Quotes = "摸鱼不是偷懒，是在给老板省电。\n工资不多，但每一秒都在到账。\n上班是为了下班，下班是为了明天还能上班。\n今天的你，又为老板的新车贡献了一个轮毂。\n别慌，钱在路上，人在工位。\n带薪如厕，是打工人最后的倔强。\n只要我不努力，老板就过不上他想要的生活。\n工作是老板的，命是自己的。\n再坚持一下，离下班又近了一秒。\n今日份的牛马已上线，正在稳定产出。";
@@ -59,6 +60,18 @@ namespace NiuMa
             get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), PreviewId); }
         }
         public static string FilePath { get { return Path.Combine(Dir, "settings.ini"); } }
+
+        public string DisplayName
+        {
+            get
+            {
+                const string oldSuffix = " · 试用版";
+                string name = (AppName ?? "").Trim();
+                if (name.EndsWith(oldSuffix, StringComparison.Ordinal))
+                    name = name.Substring(0, name.Length - oldSuffix.Length).TrimEnd();
+                return name.Length == 0 ? DefaultAppName : name;
+            }
+        }
 
         public AppSettings Clone() { return (AppSettings)MemberwiseClone(); }
 
@@ -136,13 +149,15 @@ namespace NiuMa
             catch { return false; }
         }
 
-        public static AppSettings Load()
+        public static AppSettings Load() { return LoadFrom(FilePath); }
+
+        internal static AppSettings LoadFrom(string path)
         {
             var s = new AppSettings();
             try
             {
-                if (!File.Exists(FilePath)) return s;
-                foreach (var line in File.ReadAllLines(FilePath, Encoding.UTF8))
+                if (!File.Exists(path)) return s;
+                foreach (var line in File.ReadAllLines(path, Encoding.UTF8))
                 {
                     int i = line.IndexOf('=');
                     if (i <= 0) continue;
@@ -153,7 +168,11 @@ namespace NiuMa
                     {
                         if (f.FieldType == typeof(string)) f.SetValue(s, v);
                         else if (f.FieldType == typeof(int)) f.SetValue(s, int.Parse(v, CultureInfo.InvariantCulture));
-                        else if (f.FieldType == typeof(double)) f.SetValue(s, double.Parse(v, CultureInfo.InvariantCulture));
+                        else if (f.FieldType == typeof(double))
+                        {
+                            double number = double.Parse(v, CultureInfo.InvariantCulture);
+                            if (!double.IsNaN(number) && !double.IsInfinity(number)) f.SetValue(s, number);
+                        }
                         else if (f.FieldType == typeof(bool)) f.SetValue(s, bool.Parse(v));
                     }
                     catch { }

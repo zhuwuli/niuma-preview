@@ -5,6 +5,7 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 
@@ -22,19 +23,24 @@ namespace NiuMa
         DateTime _date, _month;
         DateTime _summaryDate;
         MonthPlan _rollup;
-        DayRecord _draft;
+        DayPlan _hoursPlan;
+        bool _hoursUseSaved;
+        DayRecord _draft, _pickedRecord;
+        bool _untilRejected;
         int _editing = -1;
         bool _loading, _dirty, _inputDirty, _saving;
         TextBlock _monthTitle, _pickedTitle, _summary, _projection, _notice, _preview, _error;
+        TextBlock _hoursTitle, _hoursBody;
         UniformGrid _days;
         ComboBox _kind, _preset, _pay;
         TextBox _start, _end, _deduction;
         DatePicker _until;
         ListBox _periods;
-        Button _stage, _remove, _save, _reset;
+        Button _stage, _remove, _save, _reset, _reloadDay;
         FrameworkElement _leaveArea, _times, _amountRow;
         bool _batchMode;
-        StackPanel _dayEditor, _batchEditor;
+        FrameworkElement _dayPane, _batchPane;
+        StackPanel _batchEditor;
         WrapPanel _batchList;
         Button _batchToggle, _batchApply, _batchClear;
         ComboBox _batchKind;
@@ -44,7 +50,7 @@ namespace NiuMa
         public AttendanceWindow(MainWindow main, DateTime date)
         {
             _main = main; _book = main.Attendance;
-            Title = "出勤月历 · " + main.Current.AppName;
+            Title = "出勤月历 · " + main.Current.DisplayName;
             Icon = Ui.AppIconImage();
             Width = 840; MinWidth = 670;
             Height = Math.Min(720, SystemParameters.WorkArea.Height * 0.94);
@@ -55,7 +61,13 @@ namespace NiuMa
             Build();
             Pick(date);
             _clockTick = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(15) };
-            _clockTick.Tick += (s, e) => { if (IsVisible && WindowState != WindowState.Minimized) RefreshTotals(_main.Now()); };
+            _clockTick.Tick += (s, e) =>
+            {
+                if (!IsVisible || WindowState == WindowState.Minimized) return;
+                var now = _main.Now();
+                RefreshTotals(now);
+                if (!_batchMode) RefreshHours(now);
+            };
             _clockTick.Start();
             Closing += (s, e) => { if (!CanDiscard()) e.Cancel = true; };
             Closed += (s, e) => _clockTick.Stop();
@@ -110,7 +122,7 @@ namespace NiuMa
             var frame = new DockPanel { Margin = new Thickness(18) };
             var heading = new StackPanel { Margin = new Thickness(0, 0, 0, 14) };
             heading.Children.Add(Text("出勤月历", 27, Ui.Ink, true));
-            Add(heading, Text("点选日期，补录请假或补班。记录仅保存在本机试用版。", 13, Ui.Sub), 3);
+            Add(heading, Text("点选日期，补录请假或补班。记录仅保存在本机。", 13, Ui.Sub), 3);
             DockPanel.SetDock(heading, Dock.Top);
             frame.Children.Add(heading);
 
@@ -151,9 +163,19 @@ namespace NiuMa
             _notice = Text("", 11, Ui.Sub);
             Add(calendar, _notice, 6);
 
-            var editor = _dayEditor = new StackPanel { Margin = new Thickness(13, 10, 13, 13) };
+            var editor = new StackPanel { Margin = new Thickness(13, 10, 13, 13) };
             _pickedTitle = Text("", 18, Ui.Ink, true);
             editor.Children.Add(_pickedTitle);
+            _reloadDay = ActionButton("当天记录已更新 · 重新载入", () => { if (CanDiscard()) Pick(_date); });
+            _reloadDay.HorizontalAlignment = HorizontalAlignment.Left;
+            _reloadDay.Visibility = Visibility.Collapsed;
+            Add(editor, _reloadDay, 6);
+            _hoursTitle = Text("", 12, Accent, true);
+            _hoursBody = Text("", 12, Ui.Sub);
+            _hoursBody.Margin = new Thickness(12, 4, 8, 8);
+            var hours = new Expander { Header = _hoursTitle, Content = _hoursBody, Background = Paper,
+                BorderBrush = Line, BorderThickness = new Thickness(1) };
+            Add(editor, hours, 8);
             _kind = Choice("按每周排班", "确认出勤 / 休息日补班", "调休 / 全天不计薪");
             Add(editor, _kind);
             _leaveArea = BuildLeaveArea();
@@ -163,30 +185,79 @@ namespace NiuMa
             Add(editor, Text("连续日期应用至（可留空；跳过已有记录）", 12, Ui.Sub), 10);
             _until = new DatePicker { SelectedDateFormat = DatePickerFormat.Short, MinHeight = 28,
                 Language = System.Windows.Markup.XmlLanguage.GetLanguage("zh-CN") };
-            _until.DateValidationError += (s, e) => { e.ThrowException = false; _error.Text = "批量结束日期无效。"; };
-            Add(editor, _until, 4);
+            _until.DateValidationError += (s, e) => { e.ThrowException = false; RejectRangeDate(); };
+            _until.AddHandler(TextCompositionManager.PreviewTextInputEvent,
+                new TextCompositionEventHandler((s, e) => _untilRejected = false), true);
+            _until.PreviewKeyDown += (s, e) =>
+            {
+                if (e.Key == Key.Back || e.Key == Key.Delete ||
+                    (e.Key == Key.X && (Keyboard.Modifiers & ModifierKeys.Control) != 0)) _untilRejected = false;
+            };
+            DataObject.AddPastingHandler(_until, (s, e) => _untilRejected = false);
+            var untilRow = new DockPanel();
+            var clearUntil = ActionButton("清空", ClearRangeEnd);
+            clearUntil.Margin = new Thickness(5, 0, 0, 0);
+            DockPanel.SetDock(clearUntil, Dock.Right);
+            untilRow.Children.Add(clearUntil);
+            untilRow.Children.Add(_until);
+            Add(editor, untilRow, 4);
+
+            var actions = new StackPanel();
             _error = Text("", 12, Ui.Carrot);
-            Add(editor, _error);
+            actions.Children.Add(_error);
             _save = ActionButton("保存记录", Save, true);
             _reset = ActionButton("清除当天", ResetDay);
-            Add(editor, Row(_save, _reset), 10);
-            var editorHost = new Grid();
-            editorHost.Children.Add(editor);
-            editorHost.Children.Add(BuildBatchEditor());
+            Add(actions, Row(_save, _reset), 5);
+            var footer = new Border { Child = actions, Padding = new Thickness(13, 3, 13, 10), Background = White,
+                BorderBrush = Line, BorderThickness = new Thickness(0, 1, 0, 0) };
+            var dayPane = new DockPanel();
+            DockPanel.SetDock(footer, Dock.Bottom);
+            dayPane.Children.Add(footer);
+            dayPane.Children.Add(Scroll(editor));
+            _dayPane = dayPane;
+            _batchPane = Scroll(BuildBatchEditor());
+            _batchPane.Visibility = Visibility.Collapsed;
 
-            var left = Pane(calendar);
+            var editorHost = new Grid();
+            editorHost.Children.Add(_dayPane);
+            editorHost.Children.Add(_batchPane);
+
+            var left = Pane(Scroll(calendar));
             var right = Pane(editorHost);
             Grid.SetColumn(right, 2);
             columns.Children.Add(left); columns.Children.Add(right);
             frame.Children.Add(columns);
             Content = frame;
             _kind.SelectionChanged += (s, e) => { if (!_loading) { _dirty = true; EditorChanged(); } };
-            _until.SelectedDateChanged += (s, e) => { if (!_loading) { _dirty = true; _error.Text = ""; } };
+            _until.SelectedDateChanged += (s, e) =>
+            {
+                if (_loading || !_until.SelectedDate.HasValue) return;
+                _untilRejected = false;
+                _error.Text = "";
+            };
+        }
+
+        void RejectRangeDate()
+        {
+            if (_loading) return;
+            _untilRejected = true;
+            _error.Text = "结束日期无效，请重新输入或清空。";
+        }
+
+        void ClearRangeEnd()
+        {
+            bool wasLoading = _loading;
+            _loading = true;
+            _until.SelectedDate = null;
+            _until.Text = "";
+            _loading = wasLoading;
+            _untilRejected = false;
+            _error.Text = "";
         }
 
         FrameworkElement BuildBatchEditor()
         {
-            _batchEditor = new StackPanel { Margin = new Thickness(13, 10, 13, 13), Visibility = Visibility.Collapsed };
+            _batchEditor = new StackPanel { Margin = new Thickness(13, 10, 13, 13) };
             _batchEditor.Children.Add(Text("批量调休或补班", 18, Ui.Ink, true));
             Add(_batchEditor, Text("在左侧逐个点选日期，不用按住 Ctrl。再次点击可取消，翻月不会清空选择。", 12, Ui.Sub), 5);
             _batchKind = Choice("调休 / 全天不计薪", "补班 / 按班次计薪");
@@ -213,8 +284,13 @@ namespace NiuMa
             return new Border
             {
                 Background = White, BorderBrush = Line, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10),
-                Child = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = child }
+                Child = child
             };
+        }
+
+        static ScrollViewer Scroll(UIElement child)
+        {
+            return new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = child };
         }
 
         FrameworkElement BuildLeaveArea()
@@ -278,8 +354,8 @@ namespace NiuMa
             {
                 _batchMode = false;
                 _batchDates.Clear();
-                _batchEditor.Visibility = Visibility.Collapsed;
-                _dayEditor.Visibility = Visibility.Visible;
+                _batchPane.Visibility = Visibility.Collapsed;
+                _dayPane.Visibility = Visibility.Visible;
                 _batchToggle.Content = "多选日期 · 批量调休或补班";
                 Pick(_date.Year == _month.Year && _date.Month == _month.Month ? _date : _month);
                 return;
@@ -291,8 +367,8 @@ namespace NiuMa
             _batchMode = true;
             _batchKind.SelectedIndex = work ? 1 : 0;
             _batchOverwrite.IsChecked = false;
-            _batchEditor.Visibility = Visibility.Visible;
-            _dayEditor.Visibility = Visibility.Collapsed;
+            _batchPane.Visibility = Visibility.Visible;
+            _dayPane.Visibility = Visibility.Collapsed;
             _batchToggle.Content = "退出多选 · 返回单日编辑";
             RefreshDisplay();
         }
@@ -373,13 +449,13 @@ namespace NiuMa
         {
             _date = date.Date;
             _month = new DateTime(date.Year, date.Month, 1);
+            _pickedRecord = _book.Read(_date);
             _draft = _book.Edit(_date);
             _dirty = _inputDirty = false;
             _loading = true;
             _pickedTitle.Text = _date.ToString("M月d日") + " · " + new[] { "周日", "周一", "周二", "周三", "周四", "周五", "周六" }[(int)_date.DayOfWeek];
             _kind.SelectedIndex = (int)_draft.Kind;
-            _until.SelectedDate = null;
-            _until.Text = "";
+            ClearRangeEnd();
             _until.DisplayDateStart = _date;
             _until.DisplayDateEnd = _date.AddDays(365);
             _until.DisplayDate = _date;
@@ -392,6 +468,11 @@ namespace NiuMa
         public void RefreshDisplay()
         {
             if (_draft == null) return;
+            if (!_batchMode && !_saving && !_dirty && !_inputDirty && SavedRecordChanged())
+            {
+                Pick(_date);
+                return;
+            }
             var now = _main.Now();
             _monthTitle.Text = _month.ToString("yyyy 年 M 月");
             _rollup = null;
@@ -530,6 +611,8 @@ namespace NiuMa
             EditorChanged();
         }
 
+        bool SavedRecordChanged() { return !ReferenceEquals(_pickedRecord, _book.Read(_date)); }
+
         void EditorChanged()
         {
             bool rest = _kind.SelectedIndex == (int)DayOverride.Rest;
@@ -538,11 +621,19 @@ namespace NiuMa
             _amountRow.Visibility = _pay.SelectedIndex == (int)LeavePay.Fixed && !_main.Current.Masked ? Visibility.Visible : Visibility.Collapsed;
             _stage.Content = _editing < 0 ? "添加时段" : "更新时段";
             _remove.IsEnabled = _editing >= 0;
-            _save.IsEnabled = _book.LoadError == null;
-            _reset.IsEnabled = _book.LoadError == null && _book.Has(_date);
-            _error.Text = "";
+            bool changed = !_saving && SavedRecordChanged();
+            _reloadDay.Visibility = changed ? Visibility.Visible : Visibility.Collapsed;
+            _save.IsEnabled = !changed && _book.LoadError == null;
+            _reset.IsEnabled = !changed && _book.LoadError == null && _book.Has(_date);
+            if (!_untilRejected) _error.Text = "";
             try { SetPreview(Candidate(_inputDirty)); }
-            catch (InvalidDataException e) { _preview.Text = e.Message; }
+            catch (InvalidDataException e)
+            {
+                _preview.Text = e.Message;
+                _hoursUseSaved = true;
+                _hoursPlan = _main.Schedule.Plan(_date, _book.Read(_date));
+                RefreshHours(_main.Now());
+            }
         }
 
         DayRecord Candidate(bool includeInput)
@@ -623,14 +714,58 @@ namespace NiuMa
             var baseline = shift.Plan(_date, null);
             var result = shift.Plan(_date, record);
             decimal change = result.FullPay - baseline.FullPay;
-            _preview.Text = "当天预计  " + Money(result.FullPay) + "  ·  计薪 " + (result.PaidSeconds / 3600).ToString("0.##") + " 小时" +
-                (result.UnpaidSeconds > 0 ? "\n不计薪请假 " + (result.UnpaidSeconds / 3600).ToString("0.##") + " 小时（不重复扣午休）" : "") +
+            _preview.Text = "当天预计  " + Money(result.FullPay) +
                 (change != 0 && !_main.Current.Masked ? "\n较默认排班 " + (change > 0 ? "+" : "−") + Money(Math.Abs(change)) : "");
+            _hoursUseSaved = false;
+            _hoursPlan = result;
+            RefreshHours(_main.Now());
+        }
+
+        static string Hours(double seconds)
+        {
+            int minutes = (int)Math.Floor(Math.Max(0, seconds) / 60);
+            if (minutes == 0 && seconds > 0) return "不足 1 分钟";
+            if (minutes < 60) return minutes + " 分钟";
+            return (minutes / 60) + " 小时" + (minutes % 60 == 0 ? "" : " " + (minutes % 60) + " 分钟");
+        }
+
+        void RefreshHours(DateTime now)
+        {
+            var plan = _hoursPlan;
+            if (plan == null) return;
+            var live = plan.Date == now.Date ? plan.At(now) : null;
+            string time = live != null ? "已计薪 " + Hours(live.PaidElapsed)
+                : (plan.Date > now.Date ? "预计计薪 " : "常规计薪 ") + Hours(plan.PaidSeconds);
+            _hoursTitle.Text = "工时明细 · " + time;
+            var lines = new List<string>();
+            if (plan.IsWorkDay)
+            {
+                var shift = _main.Schedule;
+                lines.Add("班次 " + FormatTime(shift.Start) + " 至 " + FormatTime(shift.End));
+                if (shift.LunchEnd > shift.LunchStart)
+                    lines.Add("午休 " + FormatTime(shift.LunchStart) + " 至 " + FormatTime(shift.LunchEnd) + "（不计薪）");
+                lines.Add("排班计薪 " + Hours(shift.PaidBetween(0, 86400)));
+                if (plan.LeaveSeconds > 0)
+                {
+                    lines.Add("请假覆盖 " + Hours(plan.LeaveSeconds) + " 排班计薪时段");
+                    if (plan.UnpaidSeconds > 0) lines.Add("不计薪请假 " + Hours(plan.UnpaidSeconds) + "（不重复扣午休）");
+                }
+                lines.Add("常规应计薪 " + Hours(plan.PaidSeconds));
+                if (live != null && live.OvertimeSeconds > 0)
+                    lines.Add("今日加班 " + Hours(live.OvertimeSeconds) + "（不计入常规工时）");
+            }
+            else lines.Add("当天没有计薪班次。");
+            if (_hoursUseSaved) lines.Add("当前输入无效，显示已保存记录。");
+            else if (_dirty || _inputDirty) lines.Add("按当前编辑预览，尚未保存。");
+            if (plan.Date < now.Date && plan.IsWorkDay) lines.Add("历史工时按排班和出勤记录估算，不是实际打卡。");
+            _hoursBody.Text = string.Join("\n", lines);
         }
 
         void Save()
         {
             if (_saving) return;
+            if (SavedRecordChanged()) { _error.Text = "当天记录已更新，重新载入后再编辑。"; return; }
+            if (_untilRejected) { RejectRangeDate(); return; }
             try
             {
                 var record = Candidate(_inputDirty);
@@ -668,6 +803,7 @@ namespace NiuMa
 
         void ResetDay()
         {
+            if (SavedRecordChanged()) { _error.Text = "当天记录已更新，请先重新载入。"; return; }
             if (MessageBox.Show(this, "清除 " + _date.ToString("M月d日") + " 的记录并恢复默认排班？", "清除当天",
                 MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
             try { _main.SaveAttendance(new[] { _date }, new DayRecord()); Pick(_date); _error.Text = "已恢复默认排班。"; }

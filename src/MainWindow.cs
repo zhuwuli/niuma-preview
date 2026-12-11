@@ -35,7 +35,7 @@ namespace NiuMa
         SettingsWindow _settingsWindow;
         AttendanceWindow _calendarWindow;
         Border _root, _grip, _fullFrame, _miniFrame, _background;
-        TextBlock _gripText, _appLabel, _status, _countdown, _fullMask, _miniMask, _miniStatus, _detailText, _quote, _monthText;
+        TextBlock _gripText, _appLabel, _status, _countdown, _fullMask, _miniMask, _miniStatus, _speedText, _detailText, _quote, _monthText;
         TextBlock _dayWish, _monthWish, _monthWishValue, _nextWish, _miniDayWish, _miniMonthWish;
         Button _maskButton, _monthLink, _quoteButton;
         Odometer _fullNumber, _miniNumber;
@@ -121,6 +121,7 @@ namespace NiuMa
             bool b = Native.RegisterHotKey(h, 2, modifiers, 0x79);
             bool c = Native.RegisterHotKey(h, 3, modifiers, 0x7a);
             _hotkeyFailure = !a || !b || !c;
+            _tray.Text = TrayTitle();
             Native.SetExStyle(this, Native.WS_EX_TOOLWINDOW, true);
             ApplyClickThrough();
         }
@@ -319,7 +320,7 @@ namespace NiuMa
             Opacity = _gripped ? 1 : Finite(_s.WindowOpacity, 1, .2, 1);
             Title = AppTitle();
             if (_appLabel != null) _appLabel.Text = Title;
-            if (_tray != null) _tray.Text = Title.Length > 60 ? Title.Substring(0, 60) : Title;
+            if (_tray != null) _tray.Text = TrayTitle();
             ApplyClickThrough();
             if (_edgeOpen && _s.EdgeMode == 2 && !_trayHidden) _dockWatch.Start(); else _dockWatch.Stop();
             _root.ContextMenu = _menu;
@@ -330,10 +331,14 @@ namespace NiuMa
             }
         }
 
-        string AppTitle()
+        string AppTitle() { return _s.DisplayName; }
+
+        string TrayTitle()
         {
-            string name = string.IsNullOrWhiteSpace(_s.AppName) ? AppSettings.DefaultAppName : _s.AppName;
-            return name.Contains("试用版") ? name : name + " · 试用版";
+            string note = _hotkeyFailure ? "（快捷键有冲突）" : "";
+            string name = AppTitle();
+            int limit = 60 - note.Length;
+            return (name.Length > limit ? name.Substring(0, limit) : name) + note;
         }
 
         void ApplyClickThrough() { Native.SetExStyle(this, Native.WS_EX_TRANSPARENT, _s.ClickThrough && !_gripped); }
@@ -367,7 +372,7 @@ namespace NiuMa
             _background = new Border { IsHitTestVisible = false };
             layers.Children.Add(_background);
             var panel = new StackPanel { Margin = new Thickness(14, 9, 14, 12) };
-            var header = new DockPanel { Margin = new Thickness(0, 0, 0, 7) };
+            var header = new DockPanel { Margin = new Thickness(0, 0, 0, 3) };
             var actions = new StackPanel { Orientation = Orientation.Horizontal };
             _maskButton = Ui.IconButton(((char)0xE890).ToString(), "防窥 (" + MaskKey + ")", ToggleMask);
             actions.Children.Add(_maskButton);
@@ -381,6 +386,13 @@ namespace NiuMa
             _appLabel.TextTrimming = TextTrimming.CharacterEllipsis; _appLabel.TextWrapping = TextWrapping.NoWrap;
             header.Children.Add(_appLabel);
             panel.Children.Add(header);
+
+            var status = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+            _status = Ui.T("", 24, Ui.Leaf, FontWeights.Bold);
+            _countdown = Ui.T("", 12, Ui.Sub);
+            status.Children.Add(_status); status.Children.Add(_countdown);
+            panel.Children.Add(status);
+
             panel.Children.Add(Ui.T("今日已赚", 12, Ui.Sub, FontWeights.SemiBold));
             var counter = new Grid { Height = 48, ClipToBounds = true };
             _fullNumber = new Odometer(Ui.Num, 35, Ui.Carrot) { VerticalAlignment = VerticalAlignment.Center };
@@ -389,13 +401,7 @@ namespace NiuMa
             counter.Children.Add(_fullNumber); counter.Children.Add(_fullMask);
             panel.Children.Add(counter);
 
-            var status = new DockPanel { Margin = new Thickness(0, 1, 0, 8) };
-            _status = Ui.T("", 14, Ui.Blue, FontWeights.Bold); _status.Margin = new Thickness(0, 0, 10, 0);
-            _countdown = Ui.T("", 12, Ui.Sub); _countdown.VerticalAlignment = VerticalAlignment.Center;
-            DockPanel.SetDock(_status, System.Windows.Controls.Dock.Left);
-            status.Children.Add(_status); status.Children.Add(_countdown); panel.Children.Add(status);
-
-            var track = new Grid { Height = 4, Margin = new Thickness(0, 0, 0, 8) };
+            var track = new Grid { Height = 4, Margin = new Thickness(0, 2, 0, 8) };
             track.Children.Add(new Border { CornerRadius = new CornerRadius(2), Background = Ui.B("#29A48E56") });
             track.Children.Add(new Border { CornerRadius = new CornerRadius(2), Background = Ui.B("#61805D"), RenderTransform = _barScale });
             _progress = track; panel.Children.Add(track);
@@ -419,19 +425,32 @@ namespace NiuMa
                 CornerRadius = new CornerRadius(3), Visibility = Visibility.Collapsed
             };
             panel.Children.Add(_rewardCard);
-            _monthText = Ui.T("", 12, Ui.Sub);
-            _monthLink = new Button { Content = _monthText, ToolTip = "打开月历，编辑请假和补班", Padding = new Thickness(6, 4, 6, 4),
-                Background = Ui.B("#83FFF9E7"), BorderBrush = Ui.B("#CFC4A8"), HorizontalContentAlignment = HorizontalAlignment.Left, Cursor = Cursors.Hand };
+            var calendarRow = new DockPanel();
+            var arrow = Ui.T("›", 14, Ui.Leaf, FontWeights.Bold);
+            arrow.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(arrow, System.Windows.Controls.Dock.Right);
+            calendarRow.Children.Add(arrow);
+            _monthText = WishLine(11, Ui.Sub);
+            _monthText.VerticalAlignment = VerticalAlignment.Center;
+            _monthText.Margin = new Thickness(8, 0, 8, 0);
+            DockPanel.SetDock(_monthText, System.Windows.Controls.Dock.Right);
+            calendarRow.Children.Add(_monthText);
+            calendarRow.Children.Add(Ui.T("出勤月历", 12, Ui.Ink, FontWeights.SemiBold));
+            _monthLink = new Button { Content = calendarRow, ToolTip = "查看工时明细，编辑请假和补班", Padding = new Thickness(8, 4, 8, 4),
+                Background = Ui.B("#83FFF9E7"), BorderBrush = Ui.B("#CFC4A8"), HorizontalContentAlignment = HorizontalAlignment.Stretch, Cursor = Cursors.Hand };
+            System.Windows.Automation.AutomationProperties.SetName(_monthLink, "打开出勤月历");
             _monthLink.Click += (s, e) => OpenCalendar();
             panel.Children.Add(_monthLink);
 
             var extras = new StackPanel { Margin = new Thickness(0, 6, 0, 0), Visibility = Visibility.Collapsed };
+            _speedText = Ui.T("", 11, Ui.Sub);
             _detailText = WishLine(11, Ui.Sub); _quote = WishLine(11, Ui.Leaf);
             _quote.FontStyle = FontStyles.Italic;
             _quoteButton = new Button { Content = _quote, ToolTip = "换一句", Background = Brushes.Transparent, BorderThickness = new Thickness(0),
                 Cursor = Cursors.Hand, HorizontalContentAlignment = HorizontalAlignment.Left };
             _quoteButton.Click += (s, e) => { _quoteIndex++; Tick(false); };
-            extras.Children.Add(_detailText); extras.Children.Add(_quoteButton); _extras = extras; panel.Children.Add(extras);
+            extras.Children.Add(_speedText); extras.Children.Add(_detailText); extras.Children.Add(_quoteButton);
+            _extras = extras; panel.Children.Add(extras);
             layers.Children.Add(panel);
             _fullFrame = Plate(layers);
             layers.SizeChanged += (s, e) => layers.Clip = new RectangleGeometry(new Rect(layers.RenderSize), 12, 12);
@@ -603,7 +622,8 @@ namespace NiuMa
                 return;
             }
             _status.Text = state;
-            _status.Foreground = r.State == WorkState.Working || r.State == WorkState.Overtime ? Ui.Blue : Ui.Leaf;
+            _status.Foreground = r.State == WorkState.Working || r.State == WorkState.Overtime ? Ui.Blue :
+                r.State == WorkState.RestDay || r.State == WorkState.BeforeWork ? Ui.Sub : Ui.Leaf;
             switch (r.State)
             {
                 case WorkState.BeforeWork: _countdown.Text = "上班还有 " + Engine.Duration(r.SecondsToNext, true); break;
@@ -618,23 +638,22 @@ namespace NiuMa
             ((TextBlock)_maskButton.Content).Text = _s.Masked ? ((char)0xED1A).ToString() : ((char)0xE890).ToString();
             _barScale.ScaleX = r.Progress;
             _progress.Visibility = _s.ShowProgress && r.PaidSeconds > 0 ? Visibility.Visible : Visibility.Collapsed;
-            _monthLink.Visibility = _s.ShowMonthSummary ? Visibility.Visible : Visibility.Collapsed;
-            _monthText.Text = !_s.ShowMonthSummary ? "" :
-                "本月累计  " + (_s.Masked ? "****" : _s.Currency + accrued.ToString("N2")) + "    ›  出勤月历";
-            string metric = "";
-            if (_s.ShowEarningRate && !_s.Masked) metric = "赚钱速度  " + _s.Currency + r.Speed.ToString("0.#####") + " / 秒";
+            SetLine(_monthText, !_s.ShowMonthSummary ? "" :
+                "本月累计 " + (_s.Masked ? "****" : _s.Currency + accrued.ToString("N2")));
+            bool speedShown = SetLine(_speedText, _s.ShowEarningRate && !_s.Masked ? Engine.EarningRateText(r, _s.Currency) : "");
+            string payday = "";
             if (_s.ShowPayday)
             {
                 int days = Engine.DaysToPayDay(_s, now);
-                metric += (metric.Length > 0 ? "  ·  " : "") + (days == 0 ? "今天是发薪日" : "距离发薪日 " + days + " 天");
+                payday = days == 0 ? "今天是发薪日" : "距离发薪日 " + days + " 天";
             }
-            bool metrics = SetLine(_detailText, metric);
+            bool paydayShown = SetLine(_detailText, payday);
             string quote = _s.Masked || !_s.ShowQuote || _quotes.Length == 0 ? "" :
                 _quotes[(int)((now.Ticks / TimeSpan.FromMinutes(10).Ticks + _quoteIndex) % _quotes.Length)];
             bool saying = SetLine(_quote, quote);
             _quoteButton.Visibility = saying ? Visibility.Visible : Visibility.Collapsed;
             _quoteButton.ToolTip = saying ? quote + "\n单击换一句" : null;
-            _extras.Visibility = metrics || saying ? Visibility.Visible : Visibility.Collapsed;
+            _extras.Visibility = speedShown || paydayShown || saying ? Visibility.Visible : Visibility.Collapsed;
         }
 
         void SetCounter(double value, double speed)
@@ -674,8 +693,7 @@ namespace NiuMa
             trayMenu.Items.Add("复制今日战报", null, (s, e) => CopyReport());
             trayMenu.Items.Add("开源许可证", null, (s, e) => ShowLicense());
             trayMenu.Items.Add("-");
-            trayMenu.Items.Add("退出试用版", null, (s, e) => ExitApp());
-            trayMenu.Opening += (s, e) => { if (_hotkeyFailure) _tray.Text = "努力搬砖 · 试用版（有快捷键冲突）"; };
+            trayMenu.Items.Add("退出努力搬砖", null, (s, e) => ExitApp());
             _tray.ContextMenuStrip = trayMenu;
             _tray.MouseClick += (s, e) => { if (e.Button == Forms.MouseButtons.Left) ToggleVisible(); };
 
@@ -698,7 +716,7 @@ namespace NiuMa
                 _menu.Items.Add(new Separator());
                 AddMenu("设置…", OpenSettings);
                 AddMenu("隐藏到托盘", HideToTray);
-                AddMenu("退出试用版", ExitApp);
+                AddMenu("退出努力搬砖", ExitApp);
             };
             AddMenu("出勤月历", OpenCalendar);
         }
@@ -730,19 +748,24 @@ namespace NiuMa
             if (_calendarWindow != null) _calendarWindow.RefreshDisplay();
         }
 
-        public void ApplySettings(AppSettings settings, bool save)
+        public bool ApplySettings(AppSettings settings, bool save)
         {
+            if (settings.EdgeMode == 0 && settings.DockEdge != 0)
+            {
+                settings = settings.Clone();
+                settings.DockEdge = 0;
+            }
+            if (save && !_saveSettings(settings)) return false;
             var previous = _s;
             _s = settings;
-            if (_s.EdgeMode == 0) _s.DockEdge = 0;
             if (_s.EdgeMode != previous.EdgeMode) _edgeOpen = false;
             _schedule = new WorkSchedule(_s);
             if (_s.Quotes != previous.Quotes) _quotes = _s.QuoteList();
             if (_s.Wishlist != previous.Wishlist) _wishes = _s.WishItems();
             _today = null; _month = null;
             ApplyMode(true);
-            if (save) Persist();
             if (_calendarWindow != null) _calendarWindow.RefreshDisplay();
+            return true;
         }
 
         void ToggleMini() { _s.Mini = !_s.Mini; ApplyMode(true); Persist(); }
@@ -756,7 +779,7 @@ namespace NiuMa
                 if (_fullNumber != null)
                 {
                     _fullNumber.Visibility = Visibility.Collapsed;
-                    _monthText.Text = "本月累计  ****    ›  出勤月历"; SetLine(_detailText, ""); SetLine(_quote, "");
+                    SetLine(_monthText, _s.ShowMonthSummary ? "本月累计 ****" : ""); SetLine(_speedText, ""); SetLine(_quote, "");
                     _quoteButton.ToolTip = null;
                 }
                 if (_miniNumber != null) _miniNumber.Visibility = Visibility.Collapsed;
@@ -772,7 +795,7 @@ namespace NiuMa
             _s.ClickThrough = !_s.ClickThrough;
             ApplyClickThrough(); Persist();
             Notify(_s.ClickThrough ? "鼠标穿透已开启" : "鼠标穿透已关闭", _s.ClickThrough ?
-                "按 " + ThroughKey + " 或使用试用版托盘菜单关闭；贴边把手仍可用。" : "可以拖动和点击窗口了。");
+                "按 " + ThroughKey + " 或通过努力搬砖的托盘菜单关闭；贴边把手仍可用。" : "可以拖动和点击窗口了。");
         }
 
         void RecoverPlacement()
@@ -851,7 +874,7 @@ namespace NiuMa
 
         void Persist()
         {
-            if (!_saveSettings(_s)) Notify("试用版设置未保存", "请检查试用版设置目录是否可写。");
+            if (!_saveSettings(_s)) Notify("设置未保存", "请检查本机数据目录是否可写。");
         }
 
         internal void ExitApp()
