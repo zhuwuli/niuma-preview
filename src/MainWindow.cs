@@ -30,7 +30,7 @@ namespace NiuMa
         DateTime _snapshotTime, _lastSample, _outsideSince, _renderedAt;
         bool _exiting, _gripped, _trayHidden, _edgeOpen, _renderSubscribed, _dragPending, _dragging, _initialized, _hotkeyFailure, _placementPending;
         Point _dragStart;
-        System.Drawing.Rectangle _bottomWakeGrip;
+        System.Drawing.Rectangle _wakeGrip;
         Forms.NotifyIcon _tray;
         ContextMenu _menu;
         SettingsWindow _settingsWindow;
@@ -235,13 +235,17 @@ namespace NiuMa
                 Math.Abs(p.Y - _dragStart.Y) < SystemParameters.MinimumVerticalDragDistance) return;
             _dragPending = false; _dragging = true; _root.ReleaseMouseCapture();
             bool fromGrip = _gripped;
+            var previousDock = Dock;
             try { DragMove(); }
             catch (InvalidOperationException) { return; }
             finally { _dragging = false; }
             var cursor = Forms.Cursor.Position;
             var screen = Forms.Screen.FromPoint(cursor);
             var rect = Placement.Bounds(this);
-            if (fromGrip)
+            var edge = _s.EdgeMode == 0 ? Edge.None
+                : Placement.SnapEdge(rect, screen.WorkingArea, screen.Bounds, cursor,
+                    18 * VisualTreeHelper.GetDpi(this).DpiScaleX, _s.SnapToScreenBottom, previousDock);
+            if (fromGrip && edge == Edge.None)
             {
                 _s.DockEdge = 0; _edgeOpen = false;
                 ApplyMode(false);
@@ -249,11 +253,8 @@ namespace NiuMa
                 var size = Placement.Size(this);
                 rect = new System.Drawing.Rectangle(cursor.X - size.Width / 2, cursor.Y - 22, size.Width, size.Height);
             }
-            var edge = fromGrip || _s.EdgeMode == 0 ? Edge.None
-                : Placement.SnapEdge(rect, screen.WorkingArea, screen.Bounds, cursor,
-                    18 * VisualTreeHelper.GetDpi(this).DpiScaleX, _s.SnapToScreenBottom);
             Remember(rect, screen, edge);
-            _edgeOpen = false; _bottomWakeGrip = System.Drawing.Rectangle.Empty;
+            _edgeOpen = false; _wakeGrip = System.Drawing.Rectangle.Empty;
             ApplyMode(false); MoveToScreen(screen);
             Persist(); Tick(false);
         }
@@ -261,7 +262,7 @@ namespace NiuMa
         void OpenGrip()
         {
             if (!_gripped) return;
-            _bottomWakeGrip = Dock == Edge.Bottom && _s.SnapToScreenBottom ? Placement.Bounds(this) : System.Drawing.Rectangle.Empty;
+            _wakeGrip = Placement.Bounds(this);
             _edgeOpen = true;
             _outsideSince = default(DateTime);
             ApplyMode(true);
@@ -269,14 +270,31 @@ namespace NiuMa
 
         void WatchEdge()
         {
+            if (_dragPending && Mouse.LeftButton != MouseButtonState.Pressed)
+            {
+                _dragPending = false;
+                if (_root.IsMouseCaptured) _root.ReleaseMouseCapture();
+            }
+            WatchEdgeAt(Forms.Cursor.Position, Now());
+        }
+
+        System.Drawing.Rectangle OpenPanelBounds()
+        {
+            var frame = _s.Mini ? _miniFrame : _fullFrame;
+            return frame == null ? Placement.Bounds(this) : Placement.VisibleBounds(frame, this);
+        }
+
+        void WatchEdgeAt(System.Drawing.Point cursor, DateTime now)
+        {
             if (!_edgeOpen || Dock == Edge.None || _s.EdgeMode != 2 || _trayHidden) { _dockWatch.Stop(); return; }
+            var panel = OpenPanelBounds();
+            if (panel.Contains(cursor)) _wakeGrip = System.Drawing.Rectangle.Empty;
             if (_dragging || _dragPending || (_menu != null && _menu.IsOpen) ||
-                Placement.WithinOpenDock(Placement.Bounds(this), _bottomWakeGrip, Forms.Cursor.Position))
+                Placement.WithinOpenDock(panel, _wakeGrip, cursor, Dock))
             { _outsideSince = default(DateTime); return; }
-            var now = Now();
-            if (_outsideSince == default(DateTime)) _outsideSince = now;
+            if (_outsideSince == default(DateTime) || now < _outsideSince) _outsideSince = now;
             if ((now - _outsideSince).TotalMilliseconds < 550) return;
-            _edgeOpen = false; _bottomWakeGrip = System.Drawing.Rectangle.Empty; ApplyMode(true);
+            _edgeOpen = false; _wakeGrip = System.Drawing.Rectangle.Empty; ApplyMode(true);
         }
 
         static double Finite(double value, double fallback, double minimum, double maximum)
@@ -770,7 +788,7 @@ namespace NiuMa
             if (_s.EdgeMode != previous.EdgeMode || _s.SnapToScreenBottom != previous.SnapToScreenBottom)
             {
                 _edgeOpen = false;
-                _bottomWakeGrip = System.Drawing.Rectangle.Empty;
+                _wakeGrip = System.Drawing.Rectangle.Empty;
             }
             _schedule = new WorkSchedule(_s);
             if (_s.Quotes != previous.Quotes) _quotes = _s.QuoteList();
@@ -822,7 +840,7 @@ namespace NiuMa
 
         void HideToTray()
         {
-            _trayHidden = true; _edgeOpen = false; _bottomWakeGrip = System.Drawing.Rectangle.Empty;
+            _trayHidden = true; _edgeOpen = false; _wakeGrip = System.Drawing.Rectangle.Empty;
             SetRendering(false); _dockWatch.Stop();
             Hide(); Tick(false);
         }
@@ -830,7 +848,7 @@ namespace NiuMa
         void ShowFromTray()
         {
             _trayHidden = false;
-            _bottomWakeGrip = System.Drawing.Rectangle.Empty;
+            _wakeGrip = System.Drawing.Rectangle.Empty;
             _edgeOpen = _s.EdgeMode == 2 && Dock != Edge.None;
             _outsideSince = default(DateTime);
             ApplyMode(false);

@@ -148,6 +148,13 @@ internal static class PreviewTests
             Placement.WithinOpenDock(atWork, grip, new System.Drawing.Point(-1570, 1000)) &&
             !Placement.WithinOpenDock(atWork, grip, new System.Drawing.Point(-1420, 1000)),
             "open dock stays awake across its taskbar gap but not elsewhere");
+        var displayEdge = new Rectangle(0, 0, 1200, 800);
+        Check(Placement.SnapEdge(new Rectangle(-55, 200, 300, 180), displayEdge, displayEdge, new System.Drawing.Point(2, 233), 18, false) == Edge.Left &&
+            Placement.SnapEdge(new Rectangle(1070, 200, 300, 180), displayEdge, displayEdge, new System.Drawing.Point(1197, 233), 18, false) == Edge.Right,
+            "left and right pointer drops can catch an overshooting window");
+        Check(Placement.SnapEdge(new Rectangle(12, 0, 18, 64), displayEdge, displayEdge, new System.Drawing.Point(23, 25), 18, false, Edge.Left) == Edge.Left &&
+            Placement.SnapEdge(new Rectangle(950, 230, 18, 64), displayEdge, displayEdge, new System.Drawing.Point(960, 240), 18, false, Edge.Right) == Edge.None,
+            "side grip keeps its edge at a corner and detaches when dragged into the desktop");
         Check(AppSettings.Dir.EndsWith("NiuMaAttendancePreview", StringComparison.Ordinal) &&
             !AppSettings.FilePath.Contains("NiuMaTuoMinQi"), "settings path isolated from original");
         Check(settings.ShowDailyWish && settings.ShowMonthlyWish && settings.ShowProgress && settings.ShowMonthSummary &&
@@ -478,10 +485,47 @@ internal static class PreviewTests
             (Native.GetWindowLong(handle, Native.GWL_EXSTYLE) & Native.WS_EX_TRANSPARENT) == 0,
             "collapsed bottom grip aligns physically and remains interactive");
         Invoke(main, "OpenGrip");
+        var preservedBottomGrip = Field<Rectangle>(main, "_wakeGrip");
         Pump();
         Check(!Field<bool>(main, "_gripped") && Placement.Bounds(main).Bottom == primary.WorkingArea.Bottom &&
-            Field<Rectangle>(main, "_bottomWakeGrip") == bottomGrip,
+            preservedBottomGrip == bottomGrip,
             "opening the physical grip keeps its wake area and puts content above the taskbar");
+        foreach (var edge in new[] { Edge.Left, Edge.Right, Edge.Top, Edge.Bottom })
+        {
+            var docked = main.Current.Clone();
+            docked.EdgeMode = 2;
+            docked.DockEdge = (int)edge;
+            docked.SnapToScreenBottom = false;
+            main.ApplySettings(docked, false);
+            if (!Field<bool>(main, "_gripped"))
+            {
+                var reset = new System.Drawing.Point(-10000, -10000);
+                Invoke(main, "WatchEdgeAt", reset, Today);
+                Invoke(main, "WatchEdgeAt", reset, Today.AddSeconds(1));
+            }
+            Pump();
+            var anchor = Placement.Bounds(main);
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                Invoke(main, "OpenGrip");
+                Pump();
+                var panel = (Rectangle)Invoke(main, "OpenPanelBounds");
+                var center = new System.Drawing.Point(panel.Left + panel.Width / 2, panel.Top + panel.Height / 2);
+                Invoke(main, "WatchEdgeAt", center, Today);
+                var outside = new System.Drawing.Point(panel.Left - 20, panel.Top - 20);
+                if (Placement.Vertical(edge))
+                {
+                    outside = new System.Drawing.Point(edge == Edge.Left ? panel.Left - 1 : panel.Right, center.Y);
+                    Check(Placement.Bounds(main).Contains(outside) && !panel.Contains(outside), "transparent side margin is outside the visible panel " + edge);
+                }
+                Invoke(main, "WatchEdgeAt", outside, Today.AddMilliseconds(10));
+                Check(!Field<bool>(main, "_gripped"), "moving out starts, rather than skips, the dock delay " + edge);
+                Invoke(main, "WatchEdgeAt", outside, Today.AddMilliseconds(700));
+                Pump();
+                Check(Field<bool>(main, "_gripped") && main.Current.DockEdge == (int)edge &&
+                    Placement.Bounds(main).Location == anchor.Location, "open and retract preserve the original anchor " + edge);
+            }
+        }
         var removedMonitor = main.Current.Clone();
         removedMonitor.DisplayDevice = "test disconnected screen";
         main.ApplySettings(removedMonitor, false);

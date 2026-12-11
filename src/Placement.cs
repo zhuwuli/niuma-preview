@@ -29,6 +29,15 @@ namespace NiuMa
             return GetWindowRect(Handle(window), out r) ? Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom) : Rectangle.Empty;
         }
 
+        public static Rectangle VisibleBounds(FrameworkElement frame, Window window)
+        {
+            if (!frame.IsVisible || frame.ActualWidth <= 0 || frame.ActualHeight <= 0 ||
+                PresentationSource.FromVisual(frame) == null) return Bounds(window);
+            var a = frame.PointToScreen(new System.Windows.Point(0, 0));
+            var b = frame.PointToScreen(new System.Windows.Point(frame.ActualWidth, frame.ActualHeight));
+            return Rectangle.FromLTRB((int)Math.Floor(a.X), (int)Math.Floor(a.Y), (int)Math.Ceiling(b.X), (int)Math.Ceiling(b.Y));
+        }
+
         public static System.Drawing.Size Size(Window window)
         {
             var dpi = VisualTreeHelper.GetDpi(window);
@@ -66,21 +75,44 @@ namespace NiuMa
         }
 
         public static Edge SnapEdge(Rectangle window, Rectangle work, Rectangle display,
-            System.Drawing.Point cursor, double maxDistance, bool screenBottom)
+            System.Drawing.Point cursor, double maxDistance, bool screenBottom, Edge previous = Edge.None)
         {
             var area = DockArea(work, display, Edge.Bottom, screenBottom);
-            if (screenBottom && display.Contains(cursor) && display.Bottom - 1 - cursor.Y <= maxDistance &&
-                window.Bottom >= area.Bottom - maxDistance) return Edge.Bottom;
+            bool onDisplay = display.Contains(cursor);
+            bool atLeft = onDisplay && cursor.X <= work.Left + maxDistance && window.Left <= work.Left + maxDistance;
+            bool atRight = onDisplay && cursor.X >= work.Right - 1 - maxDistance && window.Right >= work.Right - maxDistance;
+            bool atBottom = screenBottom && onDisplay && display.Bottom - 1 - cursor.Y <= maxDistance &&
+                window.Bottom >= area.Bottom - maxDistance;
+            // When moving along a docked edge, keep it even if a corner is also close.
+            switch (previous)
+            {
+                case Edge.Left: if (atLeft || Math.Abs(window.Left - area.Left) <= maxDistance) return previous; break;
+                case Edge.Right: if (atRight || Math.Abs(window.Right - area.Right) <= maxDistance) return previous; break;
+                case Edge.Top: if (Math.Abs(window.Top - area.Top) <= maxDistance) return previous; break;
+                case Edge.Bottom: if (atBottom || Math.Abs(window.Bottom - area.Bottom) <= maxDistance) return previous; break;
+            }
+            if (atBottom) return Edge.Bottom;
+            if (atLeft) return Edge.Left;
+            if (atRight) return Edge.Right;
             return Nearest(window, area, maxDistance);
         }
 
-        public static bool WithinOpenDock(Rectangle panel, Rectangle oldGrip, System.Drawing.Point cursor)
+        public static bool WithinOpenDock(Rectangle panel, Rectangle oldGrip, System.Drawing.Point cursor, Edge edge = Edge.Bottom)
         {
             if (panel.Contains(cursor) || oldGrip.Contains(cursor)) return true;
-            if (oldGrip.IsEmpty || panel.Bottom >= oldGrip.Top) return false;
-            // The pointer can cross the taskbar gap on its way from the grip to the open panel.
+            if (oldGrip.IsEmpty) return false;
+            // Keep the handoff from the grip to the panel open across a taskbar or transparent margin.
+            if (Vertical(edge))
+            {
+                int top = Math.Max(panel.Top, oldGrip.Top), bottom = Math.Min(panel.Bottom, oldGrip.Bottom);
+                return cursor.Y >= top && cursor.Y < bottom && (edge == Edge.Left
+                    ? cursor.X >= oldGrip.Right && cursor.X < panel.Left
+                    : cursor.X >= panel.Right && cursor.X < oldGrip.Left);
+            }
             int left = Math.Max(panel.Left, oldGrip.Left), right = Math.Min(panel.Right, oldGrip.Right);
-            return cursor.X >= left && cursor.X < right && cursor.Y >= panel.Bottom && cursor.Y < oldGrip.Top;
+            return cursor.X >= left && cursor.X < right && (edge == Edge.Top
+                ? cursor.Y >= oldGrip.Bottom && cursor.Y < panel.Top
+                : cursor.Y >= panel.Bottom && cursor.Y < oldGrip.Top);
         }
 
         public static Edge Nearest(Rectangle window, Rectangle area, double maxDistance)
