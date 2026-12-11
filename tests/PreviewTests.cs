@@ -57,6 +57,8 @@ internal static class PreviewTests
         Check(duringLeave.State == WorkState.Leave && duringLeave.Speed == 0, "unpaid leave state");
         Check(day.At(Monday.AddHours(12.5)).State == WorkState.Lunch, "lunch status during partial leave");
         Money(day.At(Monday.AddHours(15)).Earned, 300, "resumes after leave");
+        Check(Engine.PaidProgressText(day.At(Monday.AddHours(15).AddSeconds(27))) == "已计薪 03:00:27 / 应计薪 06:00:00",
+            "paid progress shows exact elapsed and scheduled time after unpaid leave and lunch");
         record.Leaves.Add(Period(16 * 60, 17 * 60, LeavePay.Fixed, 25));
         record.Leaves.Insert(0, Period(9 * 60, 10 * 60, LeavePay.Paid));
         var path = Path.Combine(folder, "attendance.db");
@@ -133,6 +135,19 @@ internal static class PreviewTests
             Placement.SnapEdge(atWork, reserved, display, cursor, 18, true) == Edge.None &&
             Placement.SnapEdge(atBottom, reserved, display, cursor, 18, true) == Edge.Bottom,
             "bottom snap distinguishes work area from physical screen without changing the default");
+        var baseRect = new Rectangle(100, 100, 300, 200);
+        var limit = new Rectangle(0, 0, 800, 600);
+        var min = new System.Drawing.Size(150, 100);
+        var delta = new System.Drawing.Point(40, 25);
+        Check(Placement.ResizeFrom(baseRect, limit, ResizeSides.Right, delta, min) == new Rectangle(100, 100, 340, 200) &&
+            Placement.ResizeFrom(baseRect, limit, ResizeSides.Bottom, delta, min) == new Rectangle(100, 100, 300, 225),
+            "dragging a single side changes only its own axis");
+        Check(Placement.ResizeHit(new System.Windows.Point(2, 2), 300, 200, 8, Edge.None) == (ResizeSides.Left | ResizeSides.Top) &&
+            Placement.ResizeHit(new System.Windows.Point(298, 198), 300, 200, 8, Edge.Bottom) == ResizeSides.Right &&
+            Placement.ResizeFrom(baseRect, limit, ResizeSides.Left | ResizeSides.Top, delta, min) == new Rectangle(140, 125, 260, 175),
+            "corner resizing keeps the opposite edges and avoids resizing the docked edge");
+        Check(Placement.ResizeFrom(baseRect, limit, ResizeSides.Left | ResizeSides.Bottom, new System.Drawing.Point(999, 999), min) ==
+            new Rectangle(250, 100, 150, 500), "resize is bounded by the minimum and monitor");
         Check(Placement.SnapEdge(new Rectangle(-1600, 1000, 320, 160), reserved, display,
             new System.Drawing.Point(-1400, 1029), 18, true) == Edge.Bottom,
             "release in the physical bottom band also catches an overshooting window edge");
@@ -276,6 +291,13 @@ internal static class PreviewTests
         Check(statusLabel.FontSize >= 22 && statusLabel.TranslatePoint(origin, root).Y <
             Field<Odometer>(main, "_fullNumber").TranslatePoint(origin, root).Y && Field<TextBlock>(main, "_countdown").IsVisible,
             "large status and countdown sit above the amount");
+        var now = Monday.AddHours(14).AddMinutes(30);
+        var scheduled = main.Schedule.Plan(Monday, null);
+        Field<TextBlock>(main, "_hoursText").Text = "";
+        Invoke(main, "RenderText", now, scheduled.At(now));
+        Check(Field<TextBlock>(main, "_hoursText").Text.Contains("已计薪 04:30:00 / 应计薪 08:00:00") &&
+            Field<TextBlock>(main, "_countdown").Text.Contains("下班还有 3 小时 30 分"),
+            "widget shows paid time beside the progress bar without replacing the countdown");
         Check(Field<Border>(main, "_miniFrame") == null, "unused mini view not allocated");
         Invoke(main, "RenderRewards", 300d, 2100m);
         Check(Field<FrameworkElement>(main, "_rewardCard").IsVisible && Field<TextBlock>(main, "_dayWish").Text.Contains("今天赚到了") &&
@@ -559,6 +581,103 @@ internal static class PreviewTests
         Invoke(main, "HideToTray");
         Check(Field<DispatcherTimer>(main, "_tick").IsEnabled && !Field<bool>(main, "_renderSubscribed"),
             "hidden with reminders keeps only a lightweight timer");
+        Invoke(main, "ShowFromTray");
+        var floats = main.Current.Clone();
+        floats.ClickThrough = false; floats.EdgeMode = 1; floats.DockEdge = 0;
+        floats.NormalX = .4; floats.NormalY = .3; floats.Mini = false;
+        main.ApplySettings(floats, false);
+        Pump();
+        var full = Placement.Bounds(main);
+        var start = new System.Drawing.Point(full.Right - 1, full.Top + full.Height / 2);
+        Invoke(main, "BeginResize", ResizeSides.Right, start);
+        Check(Field<ResizeSides>(main, "_resizeSides") == ResizeSides.Right, "widget captures a border drag");
+        Invoke(main, "DragResize", new System.Drawing.Point(start.X + 58, start.Y));
+        Invoke(main, "EndResize");
+        Pump();
+        var fullResized = Placement.Bounds(main);
+        Check(Math.Abs(fullResized.Width - full.Width - 58) <= 2 && Math.Abs(fullResized.Height - full.Height) <= 2 &&
+            main.Current.FullWidth > 0 && main.Current.MiniWidth == 0, "full panel holds an independently resized width");
+        Invoke(main, "ToggleMini");
+        Pump();
+        var mini = Placement.Bounds(main);
+        var corner = new System.Drawing.Point(mini.Right - 1, mini.Bottom - 1);
+        Invoke(main, "BeginResize", ResizeSides.Right | ResizeSides.Bottom, corner);
+        Invoke(main, "DragResize", new System.Drawing.Point(corner.X + 49, corner.Y + 29));
+        Invoke(main, "EndResize");
+        Pump();
+        var miniResized = Placement.Bounds(main);
+        Check(Math.Abs(miniResized.Width - mini.Width - 49) <= 2 && Math.Abs(miniResized.Height - mini.Height - 29) <= 2 &&
+            main.Current.MiniWidth > 0, "mini can resize both axes and remember them");
+        Invoke(main, "ToggleMini");
+        Pump();
+        Check(Placement.Bounds(main).Size == fullResized.Size, "switching back restores the full size");
+        Invoke(main, "ToggleMini");
+        Pump();
+        Check(Placement.Bounds(main).Size == miniResized.Size, "switching again restores the separate mini size");
+        var manualIni = Path.Combine(folder, "fixture-manual-size.ini");
+        Check(main.Current.SaveTo(manualIni), "manual resize settings can be written");
+        var reloaded = AppSettings.LoadFrom(manualIni);
+        Check(reloaded.FullWidth == main.Current.FullWidth && reloaded.FullHeight == main.Current.FullHeight &&
+            reloaded.MiniWidth == main.Current.MiniWidth && reloaded.MiniHeight == main.Current.MiniHeight,
+            "both manual sizes survive settings reload");
+
+        var dock = main.Current.Clone();
+        dock.DockEdge = (int)Edge.Bottom; dock.SnapToScreenBottom = true;
+        main.ApplySettings(dock, false);
+        Pump();
+        var bottomBefore = Placement.Bounds(main);
+        var topHandle = new System.Drawing.Point(bottomBefore.Left + bottomBefore.Width / 2, bottomBefore.Top + 1);
+        Invoke(main, "BeginResize", ResizeSides.Top, topHandle);
+        Invoke(main, "DragResize", new System.Drawing.Point(topHandle.X, topHandle.Y - 24));
+        Invoke(main, "EndResize");
+        Pump();
+        Check(main.Current.DockEdge == (int)Edge.Bottom && Placement.Bounds(main).Bottom == primary.Bounds.Bottom &&
+            Math.Abs(Placement.Bounds(main).Height - bottomBefore.Height - 24) <= 2 &&
+            !Field<DispatcherTimer>(main, "_gripWatch").IsEnabled, "resizing from inside preserves physical bottom snap without auto-avoidance");
+        var firstClick = new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left, 1, 0, 0, 0);
+        var secondClick = new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left, 2, 0, 0, 0);
+        Invoke(main, "TrayClick", null, firstClick);
+        Check(Field<DispatcherTimer>(main, "_trayClick").IsEnabled && main.Current.DockEdge == (int)Edge.Bottom,
+            "first tray click waits for a possible double-click");
+        Invoke(main, "TrayDoubleClick", null, secondClick);
+        Invoke(main, "TrayClick", null, secondClick);
+        Pump();
+        Check(!Field<DispatcherTimer>(main, "_trayClick").IsEnabled && main.IsVisible && main.Current.DockEdge == 0 &&
+            main.Current.SnapToScreenBottom && primary.WorkingArea.Contains(Placement.Bounds(main)),
+            "tray double-click recovers to a reachable area without altering the bottom preference");
+
+        var wideText = main.Current.Clone();
+        wideText.Masked = false;
+        wideText.ShowDailyWish = true; wideText.ShowMonthlyWish = true; wideText.ShowQuote = true;
+        string wish = "很长的火车票心愿文字用来测试横向拉宽之后能否完整显示";
+        wideText.Wishlist = wish + "=1";
+        wideText.Quotes = new string('长', 32);
+        foreach (bool compact in new[] { false, true })
+        {
+            wideText.Mini = compact;
+            wideText.FullWidth = 245; wideText.FullHeight = 240;
+            wideText.MiniWidth = 200; wideText.MiniHeight = 63;
+            main.ApplySettings(wideText.Clone(), false);
+            Invoke(main, "RenderRewards", 300d, 2100m);
+            Pump();
+            var label = Field<TextBlock>(main, compact ? "_miniDayWish" : "_dayWish");
+            var second = Field<TextBlock>(main, compact ? "_miniMonthWish" : "_quote");
+            Capture(main, Path.Combine(folder, compact ? "narrow-mini.png" : "narrow-full.png"));
+            var narrow = label.ActualWidth;
+            var otherNarrow = second.ActualWidth;
+            var naturalText = new TextBlock { Text = label.Text, FontSize = label.FontSize, FontFamily = label.FontFamily };
+            naturalText.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
+            if (compact) wideText.MiniWidth = 790; else wideText.FullWidth = 650;
+            main.ApplySettings(wideText.Clone(), false);
+            Invoke(main, "RenderRewards", 300d, 2100m);
+            Pump();
+            Capture(main, Path.Combine(folder, compact ? "wide-mini.png" : "wide-full.png"));
+            Console.WriteLine("Responsive dimensions mini={0}: first {1}->{2} (natural {3}), second {4}->{5}",
+                compact, narrow, label.ActualWidth, naturalText.DesiredSize.Width, otherNarrow, second.ActualWidth);
+            Check(naturalText.DesiredSize.Width > narrow + 15 && label.ActualWidth >= naturalText.DesiredSize.Width - 2 &&
+                second.ActualWidth > otherNarrow + 15,
+                "horizontal growth reveals the full long label and gives the second line more space, mini=" + compact);
+        }
         main.ExitApp();
     }
 

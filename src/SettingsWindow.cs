@@ -21,7 +21,7 @@ namespace NiuMa
         CheckBox[] _days = new CheckBox[7];
         Slider _bgOp, _panelOp, _winOp, _scale;
         TextBlock _error, _preview;
-        bool _ready;
+        bool _ready, _resetSize;
         string _registeredStartup;
 
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -232,9 +232,9 @@ namespace NiuMa
             var p4 = new StackPanel { Orientation = Orientation.Horizontal };
             _scale = MakeSlider(0.5, 2.0, _s.UiZoom, "P0", p4);
             var autoBtn = new Button { Content = "重置 100%", Padding = new Thickness(8, 2, 8, 2), Margin = new Thickness(8, 0, 0, 0) };
-            autoBtn.Click += (o, e) => _scale.Value = 1.0;
+            autoBtn.Click += (o, e) => { _resetSize = true; _scale.Value = 1.0; };
             p4.Children.Add(autoBtn);
-            Row("界面大小", p4, "100% = 按当前显示器缩放");
+            Row("界面大小", p4, "可直接拖动挂件边缘。「重置 100%」保存后清除两种模式的手动尺寸。");
             _bgPath = Box(_s.BgPath);
             _bgPath.IsReadOnly = true;
             var pick = new Button { Content = "选择…", Padding = new Thickness(8, 2, 8, 2), Margin = new Thickness(6, 0, 0, 0) };
@@ -419,6 +419,8 @@ namespace NiuMa
             _s.Mini = keep.Mini; _s.Masked = keep.Masked; _s.ClickThrough = keep.ClickThrough;
             _s.DockEdge = keep.DockEdge; _s.DisplayDevice = keep.DisplayDevice; _s.EdgeAnchor = keep.EdgeAnchor;
             _s.NormalX = keep.NormalX; _s.NormalY = keep.NormalY;
+            _s.FullWidth = _resetSize ? 0 : keep.FullWidth; _s.FullHeight = _resetSize ? 0 : keep.FullHeight;
+            _s.MiniWidth = _resetSize ? 0 : keep.MiniWidth; _s.MiniHeight = _resetSize ? 0 : keep.MiniHeight;
             bool run = _autostart.IsChecked == true;
             if (!_main.ApplySettings(_s.Clone(), true)) { _error.Text = "设置未保存，请检查数据目录是否可写。"; return; }
             if (StartupNeedsUpdate(_registeredStartup, ExePath, run) && !SetAutoStart(run))
@@ -433,6 +435,7 @@ namespace NiuMa
         {
             if (MessageBox.Show(this, "把所有设置恢复为默认值？（保存后生效）", "恢复默认", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
             var d = new AppSettings();
+            _resetSize = true;
             _ready = false;
             _name.Text = d.AppName; _mode.SelectedIndex = d.SalaryMode; _amount.Text = D(d.Amount); _currency.Text = d.Currency;
             _monthDays.Text = D(d.MonthDays); _start.Text = d.StartTime; _end.Text = d.EndTime;

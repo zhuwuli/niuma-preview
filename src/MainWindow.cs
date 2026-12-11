@@ -19,7 +19,7 @@ namespace NiuMa
         internal const string ShowKey = "Ctrl+Shift+F9", MaskKey = "Ctrl+Shift+F10", ThroughKey = "Ctrl+Shift+F11";
         readonly Stopwatch _clock = Stopwatch.StartNew();
         DateTime _base = DateTime.Now;
-        readonly DispatcherTimer _tick, _dockWatch, _gripWatch;
+        readonly DispatcherTimer _tick, _dockWatch, _gripWatch, _trayClick;
         readonly Func<AppSettings, bool> _saveSettings;
         readonly AttendanceBook _book;
         AppSettings _s;
@@ -30,6 +30,11 @@ namespace NiuMa
         DateTime _snapshotTime, _lastSample, _outsideSince, _renderedAt;
         bool _exiting, _gripped, _trayHidden, _edgeOpen, _renderSubscribed, _dragPending, _dragging, _initialized, _hotkeyFailure, _placementPending;
         Point _dragStart;
+        ResizeSides _resizeSides;
+        System.Drawing.Rectangle _resizeStart, _resizeArea, _resizeBounds;
+        System.Drawing.Point _resizePointer;
+        System.Drawing.Size _resizeMinimum;
+        Forms.Screen _resizeScreen;
         System.Drawing.Rectangle _wakeGrip;
         int? _safeGripBottom;
         Forms.NotifyIcon _tray;
@@ -37,8 +42,11 @@ namespace NiuMa
         SettingsWindow _settingsWindow;
         AttendanceWindow _calendarWindow;
         Border _root, _grip, _fullFrame, _miniFrame, _background;
+        Grid _fullLayers;
+        const double CompactFullWidth = 312;
         TextBlock _gripText, _appLabel, _status, _countdown, _fullMask, _miniMask, _miniStatus, _speedText, _detailText, _quote, _monthText;
         TextBlock _dayWish, _monthWish, _monthWishValue, _nextWish, _miniDayWish, _miniMonthWish;
+        TextBlock _hoursText;
         Button _maskButton, _monthLink, _quoteButton;
         Odometer _fullNumber, _miniNumber;
         readonly ScaleTransform _barScale = new ScaleTransform(0, 1);
@@ -71,6 +79,11 @@ namespace NiuMa
             Icon = Ui.AppIconImage();
             _tick = new DispatcherTimer(DispatcherPriority.Background);
             _tick.Tick += (s, e) => Tick(true);
+            _trayClick = new DispatcherTimer(DispatcherPriority.Background)
+            {
+                Interval = TimeSpan.FromMilliseconds(Forms.SystemInformation.DoubleClickTime + 25)
+            };
+            _trayClick.Tick += (s, e) => { _trayClick.Stop(); ToggleVisible(); };
             _dockWatch = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(180) };
             _dockWatch.Tick += (s, e) => WatchEdge();
             _gripWatch = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
@@ -79,12 +92,17 @@ namespace NiuMa
                 if (!IsVisible || !WatchPhysicalGrip) return;
                 CheckBottomGrip(Placement.TaskbarCoveringGrip(Placement.Bounds(this)));
             };
-            _root = new Border { Background = Brushes.Transparent };
+            _root = new Border { Background = Ui.B("#01000000") };
             Content = _root;
             _root.PreviewMouseLeftButtonDown += OnMouseDown;
             _root.PreviewMouseLeftButtonUp += OnMouseUp;
             _root.PreviewMouseMove += OnMouseMove;
-            _root.LostMouseCapture += (s, e) => { if (!_dragging) _dragPending = false; };
+            _root.MouseLeave += (s, e) => { if (_resizeSides == ResizeSides.None) _root.Cursor = null; };
+            _root.LostMouseCapture += (s, e) =>
+            {
+                if (_resizeSides != ResizeSides.None && !_root.IsMouseCaptured) EndResize();
+                if (!_dragging) _dragPending = false;
+            };
             BuildTray();
             ApplyMode(false);
             SourceInitialized += OnSourceInitialized;
@@ -120,7 +138,7 @@ namespace NiuMa
         }
         void QueuePlacement()
         {
-            if (_exiting || _placementPending) return;
+            if (_exiting || _placementPending || _resizeSides != ResizeSides.None) return;
             _placementPending = true;
             Dispatcher.BeginInvoke(new Action(() =>
             {
@@ -179,7 +197,7 @@ namespace NiuMa
 
         void RestorePlacement()
         {
-            if (!IsVisible || _dragging) return;
+            if (!IsVisible || _dragging || _resizeSides != ResizeSides.None) return;
             var screen = Placement.Monitor(_s.DisplayDevice);
             if (screen == null)
             {
@@ -213,11 +231,22 @@ namespace NiuMa
 
         void ResizeFor(System.Drawing.Rectangle area)
         {
-            if (_gripped) return;
+            if (_gripped) { AutoSize(); return; }
             var dpi = VisualTreeHelper.GetDpi(this);
             double width = area.Width / dpi.DpiScaleX, height = area.Height / dpi.DpiScaleY;
             var view = _s.Mini ? _miniFrame : _fullFrame;
             if (view == null) return;
+            double savedWidth = _s.Mini ? _s.MiniWidth : _s.FullWidth;
+            double savedHeight = _s.Mini ? _s.MiniHeight : _s.FullHeight;
+            if (savedWidth > 0 && savedHeight > 0)
+            {
+                double zoom = Finite(_s.UiZoom, 1, .5, 2);
+                var basis = ContentSize(view);
+                SizePanel(view, FitSize(savedWidth * zoom, basis.Width, width),
+                    FitSize(savedHeight * zoom, basis.Height, height), basis);
+                return;
+            }
+            AutoSize();
             double natural = Math.Min(1.6, Math.Max(.7, height / 920)) * Finite(_s.UiZoom, 1, .5, 2);
             var scale = (ScaleTransform)view.LayoutTransform;
             double baseWidth = view.DesiredSize.Width / Math.Max(.3, scale.ScaleX);
@@ -226,6 +255,102 @@ namespace NiuMa
             if (baseHeight > 0) natural = Math.Min(natural, (height - 6) / baseHeight);
             natural = Math.Round(Math.Max(.3, natural), 3);
             if (Math.Abs(natural - scale.ScaleX) > .001) { scale.ScaleX = natural; scale.ScaleY = natural; }
+        }
+
+        static double FitSize(double requested, double content, double limit)
+        {
+            return Math.Min(limit, Math.Max(content * .64 + 8, requested));
+        }
+
+        void AutoSize()
+        {
+            if (!double.IsNaN(_root.Width)) _root.ClearValue(WidthProperty);
+            if (!double.IsNaN(_root.Height)) _root.ClearValue(HeightProperty);
+            if (_fullLayers != null) _fullLayers.Width = CompactFullWidth;
+        }
+
+        Size ContentSize(Border view)
+        {
+            view.Child.Measure(new Size(view == _fullFrame ? CompactFullWidth : double.PositiveInfinity, double.PositiveInfinity));
+            return new Size(Math.Max(1, view.Child.DesiredSize.Width + 2), Math.Max(1, view.Child.DesiredSize.Height + 2));
+        }
+
+        void SizePanel(Border view, double width, double height, Size basis)
+        {
+            if (view == _fullFrame) _fullLayers.ClearValue(WidthProperty);
+            _root.Width = width;
+            _root.Height = height;
+            var scale = (ScaleTransform)view.LayoutTransform;
+            double factor = Math.Max(.15, Math.Min(2.8, Math.Min((width - view.Margin.Left - view.Margin.Right) / basis.Width,
+                (height - view.Margin.Top - view.Margin.Bottom) / basis.Height)));
+            if (Math.Abs(factor - scale.ScaleX) > .001) scale.ScaleX = scale.ScaleY = factor;
+        }
+
+        ResizeSides ResizeHit(Point p)
+        {
+            return _gripped || _s.ClickThrough ? ResizeSides.None : Placement.ResizeHit(p, _root.ActualWidth, _root.ActualHeight, 8, Dock);
+        }
+
+        static Cursor ResizeCursor(ResizeSides sides)
+        {
+            switch (sides)
+            {
+                case ResizeSides.Left:
+                case ResizeSides.Right: return Cursors.SizeWE;
+                case ResizeSides.Top:
+                case ResizeSides.Bottom: return Cursors.SizeNS;
+                case ResizeSides.Left | ResizeSides.Top:
+                case ResizeSides.Right | ResizeSides.Bottom: return Cursors.SizeNWSE;
+                case ResizeSides.Right | ResizeSides.Top:
+                case ResizeSides.Left | ResizeSides.Bottom: return Cursors.SizeNESW;
+                default: return null;
+            }
+        }
+
+        void BeginResize(ResizeSides sides, System.Drawing.Point pointer)
+        {
+            if (!_root.CaptureMouse()) return;
+            _resizeSides = sides;
+            _resizeScreen = Forms.Screen.FromHandle(Placement.Handle(this));
+            _resizeStart = _resizeBounds = Placement.Bounds(this);
+            _resizeArea = Placement.DockArea(_resizeScreen.WorkingArea, _resizeScreen.Bounds, Dock, _s.EdgeMode == 1 && _s.SnapToScreenBottom);
+            _resizePointer = pointer;
+            var dpi = VisualTreeHelper.GetDpi(this);
+            var basis = ContentSize(_s.Mini ? _miniFrame : _fullFrame);
+            _resizeMinimum = new System.Drawing.Size(
+                Math.Min(_resizeStart.Width, (int)Math.Ceiling((basis.Width * .64 + 8) * dpi.DpiScaleX)),
+                Math.Min(_resizeStart.Height, (int)Math.Ceiling((basis.Height * .64 + 8) * dpi.DpiScaleY)));
+            _root.Cursor = ResizeCursor(sides);
+        }
+
+        void DragResize(System.Drawing.Point pointer)
+        {
+            var delta = new System.Drawing.Point(pointer.X - _resizePointer.X, pointer.Y - _resizePointer.Y);
+            var bounds = Placement.ResizeFrom(_resizeStart, _resizeArea, _resizeSides, delta, _resizeMinimum);
+            if (bounds == _resizeBounds) return;
+            _resizeBounds = bounds;
+            var view = _s.Mini ? _miniFrame : _fullFrame;
+            var dpi = VisualTreeHelper.GetDpi(this);
+            SizePanel(view, bounds.Width / dpi.DpiScaleX, bounds.Height / dpi.DpiScaleY, ContentSize(view));
+            UpdateLayout();
+            Placement.Move(this, bounds.Location);
+        }
+
+        void EndResize()
+        {
+            if (_resizeSides == ResizeSides.None) return;
+            _resizeSides = ResizeSides.None;
+            if (_root.IsMouseCaptured) _root.ReleaseMouseCapture();
+            _root.Cursor = null;
+            if (_resizeBounds == _resizeStart) return;
+            var dpi = VisualTreeHelper.GetDpi(this);
+            double zoom = Finite(_s.UiZoom, 1, .5, 2);
+            double width = _resizeBounds.Width / (dpi.DpiScaleX * zoom), height = _resizeBounds.Height / (dpi.DpiScaleY * zoom);
+            if (_s.Mini) { _s.MiniWidth = width; _s.MiniHeight = height; }
+            else { _s.FullWidth = width; _s.FullHeight = height; }
+            Remember(_resizeBounds, _resizeScreen, Dock);
+            RestorePlacement();
+            Persist();
         }
 
         void Remember(System.Drawing.Rectangle rect, Forms.Screen screen, Edge edge)
@@ -247,6 +372,13 @@ namespace NiuMa
 
         void OnMouseDown(object sender, MouseButtonEventArgs e)
         {
+            var sides = ResizeHit(e.GetPosition(_root));
+            if (sides != ResizeSides.None)
+            {
+                BeginResize(sides, Forms.Cursor.Position);
+                e.Handled = true;
+                return;
+            }
             if (OverButton(e.OriginalSource as DependencyObject)) return;
             if (!_gripped && e.ClickCount == 2) { ToggleMini(); e.Handled = true; return; }
             _dragStart = e.GetPosition(_root);
@@ -256,6 +388,7 @@ namespace NiuMa
 
         void OnMouseUp(object sender, MouseButtonEventArgs e)
         {
+            if (_resizeSides != ResizeSides.None) { EndResize(); e.Handled = true; return; }
             if (!_dragPending) return;
             _dragPending = false; _root.ReleaseMouseCapture();
             if (_gripped) OpenGrip();
@@ -264,6 +397,13 @@ namespace NiuMa
 
         void OnMouseMove(object sender, MouseEventArgs e)
         {
+            if (_resizeSides != ResizeSides.None)
+            {
+                if (e.LeftButton == MouseButtonState.Pressed) DragResize(Forms.Cursor.Position); else EndResize();
+                e.Handled = true;
+                return;
+            }
+            if (!_dragPending) _root.Cursor = ResizeCursor(ResizeHit(e.GetPosition(_root)));
             if (!_dragPending || e.LeftButton != MouseButtonState.Pressed) return;
             var p = e.GetPosition(_root);
             if (Math.Abs(p.X - _dragStart.X) < SystemParameters.MinimumHorizontalDragDistance &&
@@ -326,7 +466,7 @@ namespace NiuMa
             if (!_edgeOpen || Dock == Edge.None || _s.EdgeMode != 2 || _trayHidden) { _dockWatch.Stop(); return; }
             var panel = OpenPanelBounds();
             if (panel.Contains(cursor)) _wakeGrip = System.Drawing.Rectangle.Empty;
-            if (_dragging || _dragPending || (_menu != null && _menu.IsOpen) ||
+            if (_dragging || _dragPending || _resizeSides != ResizeSides.None || (_menu != null && _menu.IsOpen) ||
                 Placement.WithinOpenDock(panel, _wakeGrip, cursor, Dock))
             { _outsideSince = default(DateTime); return; }
             if (_outsideSince == default(DateTime) || now < _outsideSince) _outsideSince = now;
@@ -344,6 +484,7 @@ namespace NiuMa
             _gripped = Dock != Edge.None && _s.EdgeMode == 2 && !_edgeOpen;
             if (_gripped)
             {
+                AutoSize();
                 if (_grip == null)
                 {
                     _gripText = Ui.T("", 16, Brushes.White, FontWeights.Bold);
@@ -433,7 +574,7 @@ namespace NiuMa
 
         void BuildFull()
         {
-            var layers = new Grid { Width = 312, ClipToBounds = true };
+            var layers = _fullLayers = new Grid { Width = CompactFullWidth, ClipToBounds = true };
             _background = new Border { IsHitTestVisible = false };
             layers.Children.Add(_background);
             var panel = new StackPanel { Margin = new Thickness(14, 9, 14, 12) };
@@ -466,10 +607,15 @@ namespace NiuMa
             counter.Children.Add(_fullNumber); counter.Children.Add(_fullMask);
             panel.Children.Add(counter);
 
-            var track = new Grid { Height = 4, Margin = new Thickness(0, 2, 0, 8) };
+            var progress = new StackPanel { Margin = new Thickness(0, 2, 0, 8) };
+            _hoursText = Ui.T("", 12, Ui.Ink, FontWeights.SemiBold, Ui.Num);
+            _hoursText.Margin = new Thickness(0, 0, 0, 3);
+            progress.Children.Add(_hoursText);
+            var track = new Grid { Height = 4 };
             track.Children.Add(new Border { CornerRadius = new CornerRadius(2), Background = Ui.B("#29A48E56") });
             track.Children.Add(new Border { CornerRadius = new CornerRadius(2), Background = Ui.B("#61805D"), RenderTransform = _barScale });
-            _progress = track; panel.Children.Add(track);
+            progress.Children.Add(track);
+            _progress = progress; panel.Children.Add(progress);
             var wishes = new StackPanel();
             _dayWish = WishLine(12, Ui.Ink);
             _monthWish = WishLine(12, Ui.Leaf);
@@ -512,7 +658,7 @@ namespace NiuMa
             _detailText = WishLine(11, Ui.Sub); _quote = WishLine(11, Ui.Leaf);
             _quote.FontStyle = FontStyles.Italic;
             _quoteButton = new Button { Content = _quote, ToolTip = "换一句", Background = Brushes.Transparent, BorderThickness = new Thickness(0),
-                Cursor = Cursors.Hand, HorizontalContentAlignment = HorizontalAlignment.Left };
+                Cursor = Cursors.Hand, HorizontalContentAlignment = HorizontalAlignment.Stretch };
             _quoteButton.Click += (s, e) => { _quoteIndex++; Tick(false); };
             extras.Children.Add(_speedText); extras.Children.Add(_detailText); extras.Children.Add(_quoteButton);
             _extras = extras; panel.Children.Add(extras);
@@ -523,25 +669,25 @@ namespace NiuMa
 
         void BuildMini()
         {
-            var block = new StackPanel { Margin = new Thickness(11, 6, 11, 6) };
-            var row = new StackPanel { Orientation = Orientation.Horizontal };
+            var block = new StackPanel { Margin = new Thickness(11, 6, 11, 6), VerticalAlignment = VerticalAlignment.Center };
+            var row = new DockPanel();
             var counter = new Grid();
             _miniNumber = new Odometer(Ui.Num, 22, Ui.Carrot) { VerticalAlignment = VerticalAlignment.Center };
             _miniMask = Ui.T("****", 22, Ui.Carrot, FontWeights.Bold, Ui.Num);
             _miniMask.VerticalAlignment = VerticalAlignment.Center;
-            counter.Children.Add(_miniNumber); counter.Children.Add(_miniMask); row.Children.Add(counter);
-            _miniStatus = Ui.T("", 12, Ui.Sub);
+            counter.Children.Add(_miniNumber); counter.Children.Add(_miniMask);
+            DockPanel.SetDock(counter, System.Windows.Controls.Dock.Left);
+            row.Children.Add(counter);
+            _miniStatus = WishLine(12, Ui.Sub);
             _miniStatus.Margin = new Thickness(9, 0, 0, 0); _miniStatus.VerticalAlignment = VerticalAlignment.Center;
             row.Children.Add(_miniStatus);
             block.Children.Add(row);
-            var chips = new StackPanel
+            var chips = new WishPairPanel
             {
-                Orientation = Orientation.Horizontal, Margin = new Thickness(0, 3, 0, 0), Visibility = Visibility.Collapsed
+                Margin = new Thickness(0, 3, 0, 0), Visibility = Visibility.Collapsed
             };
             _miniDayWish = WishLine(11, Ui.Ink);
             _miniMonthWish = WishLine(11, Ui.Leaf);
-            _miniDayWish.MaxWidth = 140; _miniMonthWish.MaxWidth = 145;
-            _miniDayWish.Margin = new Thickness(0, 0, 9, 0);
             chips.Children.Add(_miniDayWish); chips.Children.Add(_miniMonthWish);
             _miniRewards = chips;
             block.Children.Add(chips);
@@ -693,8 +839,9 @@ namespace NiuMa
             {
                 case WorkState.BeforeWork: _countdown.Text = "上班还有 " + Engine.Duration(r.SecondsToNext, true); break;
                 case WorkState.Working: _countdown.Text = "下班还有 " + Engine.Duration(r.SecondsToNext, true); break;
-                case WorkState.Lunch: _countdown.Text = "午休还剩 " + Engine.Duration(r.SecondsToNext, true); break;
-                case WorkState.Leave: _countdown.Text = _today.AllOnLeave ? "已按月历记录计算" : "请假还剩 " + Engine.Duration(r.SecondsToNext, true); break;
+                case WorkState.Lunch: _countdown.Text = "午休还剩 " + Engine.Duration(r.SecondsToNext, true) + " · " + ShiftEndText(now); break;
+                case WorkState.Leave: _countdown.Text = _today.AllOnLeave ? "已按月历记录计算" :
+                    "请假还剩 " + Engine.Duration(r.SecondsToNext, true) + " · " + ShiftEndText(now); break;
                 case WorkState.Overtime: _countdown.Text = "已加班 " + Engine.Duration(r.OvertimeSeconds, false); break;
                 default: _countdown.Text = r.State == WorkState.RestDay ? "今天不计薪" : "今日班次已结束"; break;
             }
@@ -703,6 +850,7 @@ namespace NiuMa
             ((TextBlock)_maskButton.Content).Text = _s.Masked ? ((char)0xED1A).ToString() : ((char)0xE890).ToString();
             _barScale.ScaleX = r.Progress;
             _progress.Visibility = _s.ShowProgress && r.PaidSeconds > 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (_progress.Visibility == Visibility.Visible) _hoursText.Text = Engine.PaidProgressText(r);
             SetLine(_monthText, !_s.ShowMonthSummary ? "" :
                 "本月累计 " + (_s.Masked ? "****" : _s.Currency + accrued.ToString("N2")));
             bool speedShown = SetLine(_speedText, _s.ShowEarningRate && !_s.Masked ? Engine.EarningRateText(r, _s.Currency) : "");
@@ -719,6 +867,11 @@ namespace NiuMa
             _quoteButton.Visibility = saying ? Visibility.Visible : Visibility.Collapsed;
             _quoteButton.ToolTip = saying ? quote + "\n单击换一句" : null;
             _extras.Visibility = speedShown || paydayShown || saying ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        string ShiftEndText(DateTime now)
+        {
+            return "下班还有 " + Engine.Duration(_schedule.End * 60 - now.TimeOfDay.TotalSeconds, true);
         }
 
         void SetCounter(double value, double speed)
@@ -754,13 +907,14 @@ namespace NiuMa
             trayMenu.Items.Add("设置", null, (s, e) => OpenSettings());
             trayMenu.Items.Add("鼠标穿透 开 / 关", null, (s, e) => ToggleClickThrough());
             trayMenu.Items.Add("防窥 开 / 关", null, (s, e) => ToggleMask());
-            trayMenu.Items.Add("重新放到主屏", null, (s, e) => RecoverPlacement());
+            trayMenu.Items.Add("重新放到主屏（也可双击托盘图标）", null, (s, e) => RecoverPlacement());
             trayMenu.Items.Add("复制今日战报", null, (s, e) => CopyReport());
             trayMenu.Items.Add("开源许可证", null, (s, e) => ShowLicense());
             trayMenu.Items.Add("-");
             trayMenu.Items.Add("退出努力搬砖", null, (s, e) => ExitApp());
             _tray.ContextMenuStrip = trayMenu;
-            _tray.MouseClick += (s, e) => { if (e.Button == Forms.MouseButtons.Left) ToggleVisible(); };
+            _tray.MouseClick += TrayClick;
+            _tray.MouseDoubleClick += TrayDoubleClick;
 
             _menu = new ContextMenu();
             _menu.Opened += (s, e) =>
@@ -838,7 +992,7 @@ namespace NiuMa
             return true;
         }
 
-        void ToggleMini() { _s.Mini = !_s.Mini; ApplyMode(true); Persist(); }
+        void ToggleMini() { EndResize(); _s.Mini = !_s.Mini; ApplyMode(true); Persist(); }
 
         void ToggleMask()
         {
@@ -857,6 +1011,7 @@ namespace NiuMa
             Tick(false);
             if (_calendarWindow != null) _calendarWindow.RefreshPrivacy();
             if (_settingsWindow != null) _settingsWindow.RefreshPrivacy();
+            QueuePlacement();
             Persist();
         }
 
@@ -870,15 +1025,29 @@ namespace NiuMa
 
         void RecoverPlacement()
         {
+            EndResize();
             _s.ClickThrough = false; _s.DockEdge = 0; _s.DisplayDevice = Forms.Screen.PrimaryScreen.DeviceName;
             _s.NormalX = .94; _s.NormalY = .08;
             ShowFromTray(); Persist();
+        }
+
+        void TrayClick(object sender, Forms.MouseEventArgs e)
+        {
+            if (e.Button == Forms.MouseButtons.Left && e.Clicks == 1) { _trayClick.Stop(); _trayClick.Start(); }
+        }
+
+        void TrayDoubleClick(object sender, Forms.MouseEventArgs e)
+        {
+            if (e.Button != Forms.MouseButtons.Left) return;
+            _trayClick.Stop();
+            RecoverPlacement();
         }
 
         void ToggleVisible() { if (_trayHidden || !IsVisible || _gripped) ShowFromTray(); else HideToTray(); }
 
         void HideToTray()
         {
+            EndResize();
             _trayHidden = true; _edgeOpen = false; _wakeGrip = System.Drawing.Rectangle.Empty;
             _safeGripBottom = null;
             SetRendering(false); _dockWatch.Stop(); _gripWatch.Stop();
@@ -955,7 +1124,7 @@ namespace NiuMa
             if (_calendarWindow != null) { _calendarWindow.Close(); if (_calendarWindow != null) return; }
             if (_settingsWindow != null) _settingsWindow.Close();
             _exiting = true; Persist();
-            _tick.Stop(); _dockWatch.Stop(); _gripWatch.Stop(); SetRendering(false);
+            _tick.Stop(); _dockWatch.Stop(); _gripWatch.Stop(); _trayClick.Stop(); SetRendering(false);
             Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= DisplayChanged;
             Microsoft.Win32.SystemEvents.TimeChanged -= TimeChanged;
             _tray.Visible = false; _tray.Dispose();

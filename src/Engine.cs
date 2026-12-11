@@ -213,6 +213,17 @@ namespace NiuMa
 
     public static class Engine
     {
+        internal static string PaidProgressText(Snapshot state)
+        {
+            return "已计薪 " + ClockDuration(state.PaidElapsed) + " / 应计薪 " + ClockDuration(state.PaidSeconds);
+        }
+
+        static string ClockDuration(double seconds)
+        {
+            int n = (int)Math.Floor(Math.Max(0, seconds));
+            return string.Format("{0:00}:{1:00}:{2:00}", n / 3600, n / 60 % 60, n % 60);
+        }
+
         internal static string EarningRateText(Snapshot state, string currency)
         {
             double rate = state.Speed;

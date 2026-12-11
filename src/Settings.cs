@@ -40,6 +40,7 @@ namespace NiuMa
         public string BgPath = "";
         public int EdgeMode = 1;            // 0 off, 1 snap, 2 retract
         public bool SnapToScreenBottom;
+        public double FullWidth, FullHeight, MiniWidth, MiniHeight;
         public int DockEdge;
         public string DisplayDevice = "";
         public double NormalX = 1;
@@ -133,7 +134,9 @@ namespace NiuMa
             return sb.ToString();
         }
 
-        public bool Save()
+        public bool Save() { return SaveTo(FilePath); }
+
+        internal bool SaveTo(string path)
         {
             try
             {
@@ -144,7 +147,7 @@ namespace NiuMa
                     string s = v is double ? ((double)v).ToString("R", CultureInfo.InvariantCulture) : Convert.ToString(v, CultureInfo.InvariantCulture);
                     sb.Append(f.Name).Append('=').Append(Esc(s ?? "")).Append("\r\n");
                 }
-                LocalData.Write(FilePath, sb.ToString());
+                LocalData.Write(path, sb.ToString());
                 return true;
             }
             catch { return false; }

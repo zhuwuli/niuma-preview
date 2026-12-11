@@ -11,6 +11,9 @@ namespace NiuMa
 {
     internal enum Edge { None, Left, Right, Top, Bottom }
 
+    [Flags]
+    internal enum ResizeSides { None = 0, Left = 1, Right = 2, Top = 4, Bottom = 8 }
+
     internal static class Placement
     {
         [StructLayout(LayoutKind.Sequential)]
@@ -101,6 +104,28 @@ namespace NiuMa
         }
 
         public static bool Vertical(Edge edge) { return edge == Edge.Left || edge == Edge.Right; }
+
+        public static ResizeSides ResizeHit(System.Windows.Point point, double width, double height, double band, Edge dock)
+        {
+            var result = ResizeSides.None;
+            if (point.X < 0 || point.X >= width || point.Y < 0 || point.Y >= height) return result;
+            if (point.X < band && dock != Edge.Left) result |= ResizeSides.Left;
+            else if (point.X >= width - band && dock != Edge.Right) result |= ResizeSides.Right;
+            if (point.Y < band && dock != Edge.Top) result |= ResizeSides.Top;
+            else if (point.Y >= height - band && dock != Edge.Bottom) result |= ResizeSides.Bottom;
+            return result;
+        }
+
+        public static Rectangle ResizeFrom(Rectangle start, Rectangle allowed, ResizeSides sides,
+            System.Drawing.Point delta, System.Drawing.Size min)
+        {
+            int left = start.Left, top = start.Top, right = start.Right, bottom = start.Bottom;
+            if ((sides & ResizeSides.Left) != 0) left = Math.Max(allowed.Left, Math.Min(right - min.Width, left + delta.X));
+            if ((sides & ResizeSides.Right) != 0) right = Math.Min(allowed.Right, Math.Max(left + min.Width, right + delta.X));
+            if ((sides & ResizeSides.Top) != 0) top = Math.Max(allowed.Top, Math.Min(bottom - min.Height, top + delta.Y));
+            if ((sides & ResizeSides.Bottom) != 0) bottom = Math.Min(allowed.Bottom, Math.Max(top + min.Height, bottom + delta.Y));
+            return Rectangle.FromLTRB(left, top, right, bottom);
+        }
 
         public static Rectangle DockArea(Rectangle work, Rectangle display, Edge edge, bool screenBottom)
         {
