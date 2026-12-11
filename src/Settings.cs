@@ -39,6 +39,7 @@ namespace NiuMa
         public bool OffWorkNotify = true;
         public string BgPath = "";
         public int EdgeMode = 1;            // 0 off, 1 snap, 2 retract
+        public bool SnapToScreenBottom;
         public int DockEdge;
         public string DisplayDevice = "";
         public double NormalX = 1;

@@ -15,7 +15,7 @@ namespace NiuMa
         readonly AppSettings _s;
         readonly MainWindow _main;
         TextBox _name, _amount, _monthDays, _start, _end, _lunchS, _lunchE, _currency, _otRate, _payDay, _wish, _quotes, _bgPath;
-        ComboBox _mode, _decimals, _edge, _monthlyWish;
+        ComboBox _mode, _decimals, _edge, _bottomEdge, _monthlyWish;
         CheckBox _lunch, _topmost, _odometer, _overtime, _notify, _autostart;
         CheckBox _dailyWish, _monthWish, _progress, _monthSummary, _earningRate, _payday, _saying;
         CheckBox[] _days = new CheckBox[7];
@@ -215,6 +215,11 @@ namespace NiuMa
             _edge.SelectedIndex = Math.Max(0, Math.Min(2, _s.EdgeMode));
             _edge.SelectionChanged += (o, e) => Changed();
             Row("贴边方式", _edge, "仅吸附可直接拖走；自动收起时，点击小把手展开，或把它拖离边缘");
+            _bottomEdge = new ComboBox { MinWidth = 168 };
+            _bottomEdge.Items.Add("工作区底边（避开任务栏）"); _bottomEdge.Items.Add("屏幕最底边");
+            _bottomEdge.SelectedIndex = _s.SnapToScreenBottom ? 1 : 0;
+            _bottomEdge.SelectionChanged += (o, e) => Changed();
+            Row("底部贴边位置", _bottomEdge, "仅影响底边。贴到屏幕底边时，仅吸附可能与任务栏重叠；自动收起时只有把手贴底，展开仍避开任务栏。");
             var p1 = new StackPanel { Orientation = Orientation.Horizontal };
             _bgOp = MakeSlider(0, 1, _s.BgOpacity, "P0", p1);
             Row("背景图透明度", p1);
@@ -359,6 +364,7 @@ namespace NiuMa
             t.Decimals = _decimals.SelectedIndex + 2;
             t.Odometer = _odometer.IsChecked == true;
             t.EdgeMode = _edge.SelectedIndex < 0 ? 1 : _edge.SelectedIndex;
+            t.SnapToScreenBottom = _bottomEdge.SelectedIndex == 1;
             t.ShowDailyWish = _dailyWish.IsChecked == true;
             t.ShowMonthlyWish = _monthWish.IsChecked == true;
             t.ShowProgress = _progress.IsChecked == true;
@@ -436,6 +442,7 @@ namespace NiuMa
             _overtime.IsChecked = d.Overtime; _otRate.Text = D(d.OvertimeRate); _payDay.Text = d.PayDay.ToString();
             _decimals.SelectedIndex = d.Decimals - 2; _odometer.IsChecked = d.Odometer;
             _edge.SelectedIndex = d.EdgeMode;
+            _bottomEdge.SelectedIndex = d.SnapToScreenBottom ? 1 : 0;
             _dailyWish.IsChecked = d.ShowDailyWish; _monthWish.IsChecked = d.ShowMonthlyWish;
             _progress.IsChecked = d.ShowProgress; _monthSummary.IsChecked = d.ShowMonthSummary;
             _earningRate.IsChecked = d.ShowEarningRate; _payday.IsChecked = d.ShowPayday; _saying.IsChecked = d.ShowQuote;

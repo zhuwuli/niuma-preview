@@ -124,6 +124,30 @@ internal static class PreviewTests
         Check(Placement.Position(area, size, Edge.Bottom, 0, 0, 0).Y == 720, "bottom dock leaves room for reserved area");
         Check(Placement.Nearest(new Rectangle(-1840, -120, 300, 170), area, 18) == Edge.Top, "snap detects nearest edge only");
         Check(Placement.Nearest(new Rectangle(-1710, 130, 300, 170), area, 18) == Edge.None, "drag away clears snap");
+        var display = Rectangle.FromLTRB(-1920, -50, 0, 1030);
+        var reserved = Rectangle.FromLTRB(-1860, -50, 0, 990);
+        var atWork = new Rectangle(-1600, 830, 320, 160);
+        var atBottom = new Rectangle(-1600, 870, 320, 160);
+        var cursor = new System.Drawing.Point(-1400, 920);
+        Check(!settings.SnapToScreenBottom && Placement.SnapEdge(atWork, reserved, display, cursor, 18, false) == Edge.Bottom &&
+            Placement.SnapEdge(atWork, reserved, display, cursor, 18, true) == Edge.None &&
+            Placement.SnapEdge(atBottom, reserved, display, cursor, 18, true) == Edge.Bottom,
+            "bottom snap distinguishes work area from physical screen without changing the default");
+        Check(Placement.SnapEdge(new Rectangle(-1600, 1000, 320, 160), reserved, display,
+            new System.Drawing.Point(-1400, 1029), 18, true) == Edge.Bottom,
+            "release in the physical bottom band also catches an overshooting window edge");
+        var targetArea = Placement.DockArea(reserved, display, Edge.Bottom, true);
+        var bottom = Placement.Position(targetArea, size, Edge.Bottom, 0, 0, 0);
+        Check(bottom.X == reserved.Left && bottom.Y + size.Height == display.Bottom &&
+            Placement.DockArea(reserved, display, Edge.Left, true) == reserved &&
+            Placement.DockArea(reserved, display, Edge.Right, true) == reserved &&
+            Placement.DockArea(reserved, display, Edge.Top, true) == reserved,
+            "physical option preserves lateral work area and other edges");
+        var grip = Rectangle.FromLTRB(-1600, 1012, -1536, 1030);
+        Check(Placement.WithinOpenDock(atWork, grip, new System.Drawing.Point(-1570, 1025)) &&
+            Placement.WithinOpenDock(atWork, grip, new System.Drawing.Point(-1570, 1000)) &&
+            !Placement.WithinOpenDock(atWork, grip, new System.Drawing.Point(-1420, 1000)),
+            "open dock stays awake across its taskbar gap but not elsewhere");
         Check(AppSettings.Dir.EndsWith("NiuMaAttendancePreview", StringComparison.Ordinal) &&
             !AppSettings.FilePath.Contains("NiuMaTuoMinQi"), "settings path isolated from original");
         Check(settings.ShowDailyWish && settings.ShowMonthlyWish && settings.ShowProgress && settings.ShowMonthSummary &&
@@ -210,6 +234,18 @@ internal static class PreviewTests
     static void UiSmoke(string folder)
     {
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        Exception failure = null;
+        app.Dispatcher.BeginInvoke(new Action(() =>
+        {
+            try { RunUiCases(folder); }
+            catch (Exception e) { failure = e; app.Shutdown(1); }
+        }), DispatcherPriority.Normal);
+        app.Run();
+        if (failure != null) throw failure;
+    }
+
+    static void RunUiCases(string folder)
+    {
         var models = new AttendanceBook(null);
         var fixture = Fixture();
         fixture.AppName = "努力搬砖 · 试用版";
@@ -357,6 +393,7 @@ internal static class PreviewTests
         settings.Show();
         Pump();
         Check(Field<TextBox>(settings, "_amount").Visibility == Visibility.Hidden, "salary setting hidden in privacy mode");
+        Check(Field<ComboBox>(settings, "_bottomEdge").SelectedIndex == 0, "settings exposes a work-area bottom default");
         Check((string)Field<ComboBox>(settings, "_monthlyWish").SelectedItem == "火车票",
             "settings uses the existing wish list for pinned monthly goals");
         Field<TextBox>(settings, "_name").Text = "unsaved test name";
@@ -418,6 +455,33 @@ internal static class PreviewTests
         Invoke(main, "ShowFromTray");
         Pump();
         Check(main.IsVisible, "restore from tray");
+        var primary = System.Windows.Forms.Screen.PrimaryScreen;
+        var dockBottom = main.Current.Clone();
+        dockBottom.DockEdge = (int)Edge.Bottom;
+        dockBottom.EdgeMode = 1;
+        dockBottom.SnapToScreenBottom = false;
+        main.ApplySettings(dockBottom, false);
+        Pump();
+        Check(Placement.Bounds(main).Bottom == primary.WorkingArea.Bottom, "default bottom widget stays above reserved area");
+        var physicalBottom = dockBottom.Clone();
+        physicalBottom.SnapToScreenBottom = true;
+        main.ApplySettings(physicalBottom, false);
+        Pump();
+        Check(Placement.Bounds(main).Bottom == primary.Bounds.Bottom && Field<Border>(main, "_miniFrame").Margin.Bottom == 0,
+            "physical bottom dock aligns the native window and visible frame with the screen");
+        var retractBottom = physicalBottom.Clone();
+        retractBottom.EdgeMode = 2;
+        main.ApplySettings(retractBottom, false);
+        Pump();
+        var bottomGrip = Placement.Bounds(main);
+        Check(Field<bool>(main, "_gripped") && bottomGrip.Bottom == primary.Bounds.Bottom &&
+            (Native.GetWindowLong(handle, Native.GWL_EXSTYLE) & Native.WS_EX_TRANSPARENT) == 0,
+            "collapsed bottom grip aligns physically and remains interactive");
+        Invoke(main, "OpenGrip");
+        Pump();
+        Check(!Field<bool>(main, "_gripped") && Placement.Bounds(main).Bottom == primary.WorkingArea.Bottom &&
+            Field<Rectangle>(main, "_bottomWakeGrip") == bottomGrip,
+            "opening the physical grip keeps its wake area and puts content above the taskbar");
         var removedMonitor = main.Current.Clone();
         removedMonitor.DisplayDevice = "test disconnected screen";
         main.ApplySettings(removedMonitor, false);

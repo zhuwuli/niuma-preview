@@ -59,6 +59,30 @@ namespace NiuMa
 
         public static bool Vertical(Edge edge) { return edge == Edge.Left || edge == Edge.Right; }
 
+        public static Rectangle DockArea(Rectangle work, Rectangle display, Edge edge, bool screenBottom)
+        {
+            if (edge != Edge.Bottom || !screenBottom || display.Bottom <= work.Bottom) return work;
+            return Rectangle.FromLTRB(work.Left, work.Top, work.Right, display.Bottom);
+        }
+
+        public static Edge SnapEdge(Rectangle window, Rectangle work, Rectangle display,
+            System.Drawing.Point cursor, double maxDistance, bool screenBottom)
+        {
+            var area = DockArea(work, display, Edge.Bottom, screenBottom);
+            if (screenBottom && display.Contains(cursor) && display.Bottom - 1 - cursor.Y <= maxDistance &&
+                window.Bottom >= area.Bottom - maxDistance) return Edge.Bottom;
+            return Nearest(window, area, maxDistance);
+        }
+
+        public static bool WithinOpenDock(Rectangle panel, Rectangle oldGrip, System.Drawing.Point cursor)
+        {
+            if (panel.Contains(cursor) || oldGrip.Contains(cursor)) return true;
+            if (oldGrip.IsEmpty || panel.Bottom >= oldGrip.Top) return false;
+            // The pointer can cross the taskbar gap on its way from the grip to the open panel.
+            int left = Math.Max(panel.Left, oldGrip.Left), right = Math.Min(panel.Right, oldGrip.Right);
+            return cursor.X >= left && cursor.X < right && cursor.Y >= panel.Bottom && cursor.Y < oldGrip.Top;
+        }
+
         public static Edge Nearest(Rectangle window, Rectangle area, double maxDistance)
         {
             double[] distances = { Math.Abs(window.Left - area.Left), Math.Abs(window.Right - area.Right),

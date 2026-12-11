@@ -13,7 +13,7 @@ using System.Windows.Media.Imaging;
 [assembly: TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 [assembly: AssemblyTitle("努力搬砖")]
 [assembly: AssemblyProduct("努力搬砖")]
-[assembly: AssemblyVersion("1.4.1.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
 
 namespace NiuMa
 {
