@@ -19,7 +19,7 @@ namespace NiuMa
         internal const string ShowKey = "Ctrl+Shift+F9", MaskKey = "Ctrl+Shift+F10", ThroughKey = "Ctrl+Shift+F11";
         readonly Stopwatch _clock = Stopwatch.StartNew();
         DateTime _base = DateTime.Now;
-        readonly DispatcherTimer _tick, _dockWatch;
+        readonly DispatcherTimer _tick, _dockWatch, _gripWatch;
         readonly Func<AppSettings, bool> _saveSettings;
         readonly AttendanceBook _book;
         AppSettings _s;
@@ -31,6 +31,7 @@ namespace NiuMa
         bool _exiting, _gripped, _trayHidden, _edgeOpen, _renderSubscribed, _dragPending, _dragging, _initialized, _hotkeyFailure, _placementPending;
         Point _dragStart;
         System.Drawing.Rectangle _wakeGrip;
+        int? _safeGripBottom;
         Forms.NotifyIcon _tray;
         ContextMenu _menu;
         SettingsWindow _settingsWindow;
@@ -72,6 +73,12 @@ namespace NiuMa
             _tick.Tick += (s, e) => Tick(true);
             _dockWatch = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(180) };
             _dockWatch.Tick += (s, e) => WatchEdge();
+            _gripWatch = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
+            _gripWatch.Tick += (s, e) =>
+            {
+                if (!IsVisible || !WatchPhysicalGrip) return;
+                CheckBottomGrip(Placement.TaskbarCoveringGrip(Placement.Bounds(this)));
+            };
             _root = new Border { Background = Brushes.Transparent };
             Content = _root;
             _root.PreviewMouseLeftButtonDown += OnMouseDown;
@@ -97,7 +104,16 @@ namespace NiuMa
             return value;
         }
 
-        void DisplayChanged(object s, EventArgs e) { QueuePlacement(); }
+        void DisplayChanged(object s, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_exiting) return;
+                _safeGripBottom = null;
+                UpdateGripWatch();
+                QueuePlacement();
+            }));
+        }
         void TimeChanged(object s, EventArgs e)
         {
             if (!_exiting) Dispatcher.BeginInvoke(new Action(() => { if (!_exiting) { _lastSample = default(DateTime); Tick(false); } }));
@@ -143,6 +159,23 @@ namespace NiuMa
 
         Edge Dock { get { return _s.EdgeMode == 0 || _s.DockEdge < 1 || _s.DockEdge > 4 ? Edge.None : (Edge)_s.DockEdge; } }
         bool ContentVisible { get { return IsVisible && !_trayHidden && !_gripped; } }
+        bool WatchPhysicalGrip { get { return _gripped && !_trayHidden && Dock == Edge.Bottom && _s.SnapToScreenBottom && !_safeGripBottom.HasValue; } }
+
+        void UpdateGripWatch()
+        {
+            if (WatchPhysicalGrip) _gripWatch.Start(); else _gripWatch.Stop();
+        }
+
+        void CheckBottomGrip(System.Drawing.Rectangle taskbar)
+        {
+            if (!WatchPhysicalGrip || taskbar.IsEmpty) return;
+            var screen = Forms.Screen.FromHandle(Placement.Handle(this));
+            var bottom = Placement.UncoveredBottom(screen.WorkingArea, screen.Bounds, Placement.Bounds(this), taskbar);
+            if (!bottom.HasValue) return;
+            _safeGripBottom = bottom;
+            MoveToScreen(screen);
+            UpdateGripWatch();
+        }
 
         void RestorePlacement()
         {
@@ -165,6 +198,8 @@ namespace NiuMa
             UpdateLayout();
             var work = screen.WorkingArea;
             var docking = Placement.DockArea(work, screen.Bounds, Dock, _s.SnapToScreenBottom && (_gripped || _s.EdgeMode == 1));
+            if (_gripped && Dock == Edge.Bottom && _safeGripBottom.HasValue)
+                docking = System.Drawing.Rectangle.FromLTRB(work.Left, work.Top, work.Right, _safeGripBottom.Value);
             PlaceIn(docking);
             ResizeFor(work);
             UpdateLayout();
@@ -255,6 +290,7 @@ namespace NiuMa
             }
             Remember(rect, screen, edge);
             _edgeOpen = false; _wakeGrip = System.Drawing.Rectangle.Empty;
+            _safeGripBottom = null;
             ApplyMode(false); MoveToScreen(screen);
             Persist(); Tick(false);
         }
@@ -263,6 +299,7 @@ namespace NiuMa
         {
             if (!_gripped) return;
             _wakeGrip = Placement.Bounds(this);
+            _safeGripBottom = null;
             _edgeOpen = true;
             _outsideSince = default(DateTime);
             ApplyMode(true);
@@ -350,6 +387,7 @@ namespace NiuMa
             if (_tray != null) _tray.Text = TrayTitle();
             ApplyClickThrough();
             if (_edgeOpen && _s.EdgeMode == 2 && !_trayHidden) _dockWatch.Start(); else _dockWatch.Stop();
+            UpdateGripWatch();
             _root.ContextMenu = _menu;
             if (refresh && _initialized)
             {
@@ -789,6 +827,7 @@ namespace NiuMa
             {
                 _edgeOpen = false;
                 _wakeGrip = System.Drawing.Rectangle.Empty;
+                _safeGripBottom = null;
             }
             _schedule = new WorkSchedule(_s);
             if (_s.Quotes != previous.Quotes) _quotes = _s.QuoteList();
@@ -841,7 +880,8 @@ namespace NiuMa
         void HideToTray()
         {
             _trayHidden = true; _edgeOpen = false; _wakeGrip = System.Drawing.Rectangle.Empty;
-            SetRendering(false); _dockWatch.Stop();
+            _safeGripBottom = null;
+            SetRendering(false); _dockWatch.Stop(); _gripWatch.Stop();
             Hide(); Tick(false);
         }
 
@@ -915,7 +955,7 @@ namespace NiuMa
             if (_calendarWindow != null) { _calendarWindow.Close(); if (_calendarWindow != null) return; }
             if (_settingsWindow != null) _settingsWindow.Close();
             _exiting = true; Persist();
-            _tick.Stop(); _dockWatch.Stop(); SetRendering(false);
+            _tick.Stop(); _dockWatch.Stop(); _gripWatch.Stop(); SetRendering(false);
             Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= DisplayChanged;
             Microsoft.Win32.SystemEvents.TimeChanged -= TimeChanged;
             _tray.Visible = false; _tray.Dispose();

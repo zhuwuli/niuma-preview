@@ -144,6 +144,11 @@ internal static class PreviewTests
             Placement.DockArea(reserved, display, Edge.Top, true) == reserved,
             "physical option preserves lateral work area and other edges");
         var grip = Rectangle.FromLTRB(-1600, 1012, -1536, 1030);
+        var lowerTaskbar = Rectangle.FromLTRB(-1920, 990, 0, 1030);
+        Check(Placement.UncoveredBottom(reserved, display, grip, lowerTaskbar) == 990 &&
+            Placement.UncoveredBottom(display, display, grip, lowerTaskbar) == 990 &&
+            !Placement.UncoveredBottom(reserved, display, grip, Rectangle.Empty).HasValue,
+            "taskbar occlusion yields a reachable edge even if an auto-hidden taskbar reserves no work area");
         Check(Placement.WithinOpenDock(atWork, grip, new System.Drawing.Point(-1570, 1025)) &&
             Placement.WithinOpenDock(atWork, grip, new System.Drawing.Point(-1570, 1000)) &&
             !Placement.WithinOpenDock(atWork, grip, new System.Drawing.Point(-1420, 1000)),
@@ -490,6 +495,21 @@ internal static class PreviewTests
         Check(!Field<bool>(main, "_gripped") && Placement.Bounds(main).Bottom == primary.WorkingArea.Bottom &&
             preservedBottomGrip == bottomGrip,
             "opening the physical grip keeps its wake area and puts content above the taskbar");
+        var away = new System.Drawing.Point(-10000, -10000);
+        Invoke(main, "WatchEdgeAt", away, Today);
+        Invoke(main, "WatchEdgeAt", away, Today.AddSeconds(1));
+        Pump();
+        var taskbar = Rectangle.FromLTRB(primary.Bounds.Left, primary.Bounds.Bottom - 40, primary.Bounds.Right, primary.Bounds.Bottom);
+        Check(Field<DispatcherTimer>(main, "_gripWatch").IsEnabled, "a physical bottom grip stays monitored after retraction");
+        Invoke(main, "CheckBottomGrip", taskbar);
+        Pump();
+        Check(Placement.Bounds(main).Bottom == Math.Min(primary.WorkingArea.Bottom, taskbar.Top) &&
+            main.Current.SnapToScreenBottom && Field<bool>(main, "_gripped") &&
+            !Field<DispatcherTimer>(main, "_gripWatch").IsEnabled,
+            "a later taskbar occlusion moves the grip to safety without changing the user's preference");
+        Invoke(main, "OpenGrip");
+        Pump();
+        Check(!Field<bool>(main, "_gripped"), "fallback grip can still open");
         foreach (var edge in new[] { Edge.Left, Edge.Right, Edge.Top, Edge.Bottom })
         {
             var docked = main.Current.Clone();

@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -21,12 +22,45 @@ namespace NiuMa
         [DllImport("user32.dll")]
         static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, uint flags);
 
+        [DllImport("user32.dll")]
+        static extern IntPtr WindowFromPoint(System.Drawing.Point point);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr GetAncestor(IntPtr window, uint flags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern int GetClassName(IntPtr window, StringBuilder name, int length);
+
         public static IntPtr Handle(Window window) { return new WindowInteropHelper(window).Handle; }
 
         public static Rectangle Bounds(Window window)
         {
+            return Bounds(Handle(window));
+        }
+
+        static Rectangle Bounds(IntPtr window)
+        {
             WinRect r;
-            return GetWindowRect(Handle(window), out r) ? Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom) : Rectangle.Empty;
+            return GetWindowRect(window, out r) ? Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom) : Rectangle.Empty;
+        }
+
+        public static Rectangle TaskbarCoveringGrip(Rectangle grip)
+        {
+            var hit = WindowFromPoint(new System.Drawing.Point(grip.Left + grip.Width / 2, grip.Top + grip.Height / 2));
+            if (hit == IntPtr.Zero) return Rectangle.Empty;
+            var root = GetAncestor(hit, 2);
+            var name = new StringBuilder(40);
+            GetClassName(root, name, name.Capacity);
+            var type = name.ToString();
+            return type == "Shell_TrayWnd" || type == "Shell_SecondaryTrayWnd" ? Bounds(root) : Rectangle.Empty;
+        }
+
+        public static int? UncoveredBottom(Rectangle work, Rectangle display, Rectangle grip, Rectangle taskbar)
+        {
+            if (!taskbar.IntersectsWith(grip) || taskbar.Bottom < display.Bottom - 2 ||
+                taskbar.Top < display.Top + display.Height / 2) return null;
+            int bottom = Math.Min(work.Bottom, taskbar.Top);
+            return bottom >= work.Top + grip.Height && bottom < grip.Bottom ? bottom : (int?)null;
         }
 
         public static Rectangle VisibleBounds(FrameworkElement frame, Window window)
